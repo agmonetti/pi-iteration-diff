@@ -1,5 +1,30 @@
 # PROGRESS.md — Project Living Log
 
+### 2026-11-27 — Real capture and diff engine support (binaries, symlinks, renames, scalable diff/limits, FR-19)
+
+**Changed**
+- `src/snapshots/model.ts`: added first-class `BinaryEntry` (`size`, `sha256`, `format`), `detectBinaryFormat()` (magic-byte detection for PNG, JPEG, GIF, WebP, WAV, PDF, ZIP, GZIP, ZSTD, XZ, BZIP2, 7Z, ELF, WASM, Mach-O, SQLite, MP4, OGG, FLAC, MP3, WOFF/WOFF2/OTF/TTF/ICO, BMP, PE), optional `binaries`/`symlinks` maps on `Snapshot`, and `kind: "renamed"` (`previousPath`, `similarity`) + `binary`/`symlink` fields on `FileDelta`. `compareSnapshots()` now tracks binary changes, binary↔text transitions, internal symlink changes/transitions, and detects exact (text/binary/symlink, 100%) and modified text renames (≥50% line-byte similarity, bounded to 200×200 unmatched candidates).
+- `src/snapshots/capture.ts`: raised default limits (`maxFiles: 50_000`, `maxFileBytes: 8 MiB`, `maxBytes: 128 MiB`, `maxEnumerationBytes: 16 MiB`, `maxDepth: 64`, `maxMs: 10_000`); added bounded concurrency (16 workers) with exact reserved-byte accounting and live parent/descriptor identity checks preserved. All binary files (including oversized non-PNG binaries up to 64 MiB stream-hashed in 64 KiB chunks with UTF-8 split-tail safe 8 KiB prefix probing) are recorded in `binaries` without consuming text memory or failing with `file-size-limit`. Internal workspace symlinks are recorded in `symlinks` by link target without following links; external symlinks, hardlinks, and special files remain strictly rejected.
+- `src/diffs/iteration-diff.ts`: replaced the quadratic DP/250k-cell cap with an interned `Int32Array` diff pipeline: O(N+M) prefix/suffix + disjoint fast path, exact Myers (`d <= 500`), Patience unique-line anchoring (O(U log U) LIS), Myers (1986) linear-space divide-and-conquer middle snake, and lossless block-hunk fallback so difficult files never fail with `Diff unavailable: comparison cells`. Raised viewer ceilings (`files: 500`, `fileBytes: 16 MiB`, `bytes: 128 MiB`, `fileLines: 200_000`, `lines: 500_000`, `rows: 500_000`) and added optional custom limits parameter. Added real structured output for binary deltas, binary↔text transitions (including the text hunk), symlink deltas/transitions, and exact/edited renames.
+- `src/ui/diff-panel.ts`: raised virtualized row bounds (`MAX_FILE_ROWS: 25_000`, `MAX_CONTENT_ROWS: 100_000`), added `R` badge and `old → new` secondary path display for renames, `[format · size]` binary summaries and binary count in header line 2, dynamic viewer-limit notice localization, and rename provenance (`renamed from ...`) in `a`/`c` context headers.
+- `tests/snapshot-model.test.ts`, `tests/snapshot-capture.test.ts`, `tests/iteration-diff.test.ts`, `tests/diff-panel.test.ts`, `tests/diff-auto-open.test.ts`: updated legacy fallback assertions and added unit/integration coverage for binary metadata/transitions, oversized non-PNG binaries, UTF-8 probe boundary straddling, internal symlinks, exact/edited/binary/symlink renames, 501×501 & 20,000-line diffs, Patience anchoring, linear-space Myers without unique anchors, tight work-budget lossless fallback, and rename/binary UI rendering.
+- `README.md`: updated Limitations section to reflect the new capabilities and real ceilings (preserving the pre-existing uncommitted line-1 edit).
+
+**Executed Tests**
+| Command / case | Environment | Result | Evidence |
+|---|---|---|---|
+| `npm run check` | Arch Linux, Node v26.13.1 | PASS | `tsc --noEmit` clean; 207 tests passed, 0 failed (8.77s); 512-file / 2 MiB capture 219.2 ms (down from 439.3 ms) |
+| `lens_diagnostics source=lsp scope=paths` on 4 changed `src/` files | Arch Linux | PASS (types) | 0 errors; 107 auxiliary style warnings only (existing `no-non-null-assertion` / `nested-ternary` style rules) |
+| Native macOS / Windows CI & interactive Pi/Herdr manual validation | Local Linux host | NOT RUN | Automated Linux suite only; cross-platform CI and live Pi/Herdr verification pending |
+
+**Failures / limits / decisions**
+- First run after refactor caught two real bugs immediately fixed before green: (1) `capture-cancelled-or-timeout` needed `omitted.set(path, reason)` before rethrow to preserve the `cancel-read` portability contract; (2) `MYERS_EXACT_MAX_D = 1500` exhausted `fileWork = 2_000_000` before `findMiddleSnake` could run on 1800×1800 repeated-line diffs — lowering `MYERS_EXACT_MAX_D` to `500` and raising `fileWork` to `4_000_000` restored exact minimal 900/900 edits in ~45 ms.
+- Binaries larger than 64 MiB are not stream-hashed (size + format only; identical-size comparison reports `unknown-endpoint`). Text files larger than 8 MiB still produce honest `file-size-limit` partial captures. Fuzzy rename matching is capped at 200×200 unmatched files to bound worst-case work.
+- Core engine, UI, and tests committed in `eb4c268`; pre-existing uncommitted `README.md` line-1 heading edit preserved and excluded from commits.
+
+**Next Step**
+- Review diff / commit cleanly (excluding the pre-existing `README.md` line-1 change) or proceed to the next fallback front (lifecycle/sources or narrow/non-fullscreen UI fallback).
+
 ### 2026-11-14 — Clipboard copy for selections and the whole iteration diff (Issue #4, FR-27)
 
 **Changed**
