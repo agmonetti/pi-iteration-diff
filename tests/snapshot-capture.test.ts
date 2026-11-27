@@ -5,7 +5,7 @@ import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { mock, test } from "node:test";
 import { promisify } from "node:util";
-import { captureSnapshot, workspaceRoot } from "../src/snapshots/capture.js";
+import { captureSnapshot, defaultLimits, workspaceRoot } from "../src/snapshots/capture.js";
 import { createIterationView } from "../src/diffs/iteration-diff.js";
 import { compareSnapshots } from "../src/snapshots/model.js";
 import { workspace } from "./fixtures/workspace.js";
@@ -66,63 +66,97 @@ test("capture and review dispersed edits in a large text file", async () => {
   } finally { await w.close(); }
 });
 
-test("binary and non-UTF-8 omissions keep text capture complete but transitions remain partial", async () => {
+test("binary and non-UTF-8 files are tracked with metadata including binary-to-text transitions", async () => {
   const w = await workspace();
   try {
-    await w.write("image.png", Buffer.from([137, 80, 78, 71, 0, 255]));
+    await w.write("image.png", Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 0, 255]));
     await w.write("legacy.dat", Buffer.from([255]));
     await w.write("text.txt", "before\n");
     const before = await captureSnapshot(w.root);
     assert.deepEqual(before.issues, []);
-    for (const path of ["image.png", "legacy.dat"]) {
-      assert.equal(before.omitted.get(path), "binary-or-encoding");
-      assert.equal(before.files.has(path), false);
-    }
+    assert.equal(before.binaries?.get("image.png")?.format, "PNG");
+    assert.equal(before.binaries?.get("image.png")?.size, 10);
+    assert.equal(before.binaries?.get("legacy.dat")?.format, "binary");
+    assert.equal(before.files.has("image.png"), false);
+    assert.equal(before.files.has("legacy.dat"), false);
+
+    // Unchanged binaries produce zero delta and keep capture complete.
     await w.write("text.txt", "after\n");
     const delta = compareSnapshots(before, await captureSnapshot(w.root));
     assert.equal(delta.status, "complete");
     assert.deepEqual(delta.changes.map(change => change.path), ["text.txt"]);
+
+    // Modified binary produces a complete binary delta with distinct hashes.
+    await w.write("legacy.dat", Buffer.from([255, 254, 0]));
+    const modBin = compareSnapshots(before, await captureSnapshot(w.root));
+    assert.equal(modBin.status, "complete");
+    const binChange = modBin.changes.find(c => c.path === "legacy.dat")!;
+    assert.equal(binChange.kind, "modified");
+    assert.equal(binChange.binary?.before?.size, 1);
+    assert.equal(binChange.binary?.after?.size, 3);
+    assert.notEqual(binChange.binary?.before?.sha256, binChange.binary?.after?.sha256);
+
+    // Binary <-> text transitions produce complete deltas with both endpoints populated.
     await w.write("image.png", "now text\n");
     const text = await captureSnapshot(w.root);
-    for (const [old, next] of [[before, text], [text, before]]) {
-      const transition = compareSnapshots(old, next);
-      assert.equal(transition.status, "partial");
-      assert.ok(transition.issues.includes("unknown-endpoint"));
-      assert.ok(!transition.changes.some(change => change.path === "image.png"));
-    }
+    const binToText = compareSnapshots(before, text);
+    assert.equal(binToText.status, "complete");
+    const forward = binToText.changes.find(c => c.path === "image.png")!;
+    assert.equal(forward.kind, "modified");
+    assert.equal(forward.binary?.before?.format, "PNG");
+    assert.equal(forward.after?.toString(), "now text\n");
+
+    const textToBin = compareSnapshots(text, before);
+    assert.equal(textToBin.status, "complete");
+    const backward = textToBin.changes.find(c => c.path === "image.png")!;
+    assert.equal(backward.kind, "modified");
+    assert.equal(backward.before?.toString(), "now text\n");
+    assert.equal(backward.binary?.after?.format, "PNG");
   } finally { await w.close(); }
 });
 
-test("oversized PNG assets and internal links to captured text are scoped omissions", async () => {
+test("oversized binaries of any format and internal symlinks produce real complete deltas", async () => {
   const w = await workspace();
   try {
     await w.write("style.css", "before\n");
     await w.write("theme.conf", "theme\n");
     await symlink("theme.conf", join(w.root, "active.conf"));
-    await w.write("wallpaper.png", Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), Buffer.alloc(1024 * 1024)]));
+    await w.write("wallpaper.png", Buffer.concat([Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), Buffer.alloc(defaultLimits.maxFileBytes + 64)]));
+    await w.write("doc.pdf", Buffer.concat([Buffer.from("%PDF-1.7\n"), Buffer.alloc(defaultLimits.maxFileBytes + 64)]));
     const before = await captureSnapshot(w.root);
     assert.deepEqual(before.issues, []);
-    assert.equal(before.omitted.get("wallpaper.png"), "binary-or-encoding");
-    assert.equal(before.omitted.get("active.conf"), "symlink:theme.conf");
+    assert.equal(before.binaries?.get("wallpaper.png")?.format, "PNG");
+    assert.equal(before.binaries?.get("doc.pdf")?.format, "PDF");
+    assert.ok(before.binaries?.get("doc.pdf")?.sha256);
+    assert.equal(before.symlinks?.get("active.conf"), "theme.conf");
+
     await w.write("style.css", "after\n");
     const after = await captureSnapshot(w.root);
     assert.deepEqual(compareSnapshots(before, after).changes.map(c => c.path), ["style.css"]);
     assert.equal(compareSnapshots(before, after).status, "complete");
+
+    // Retargeting, deleting, and replacing an internal symlink produce complete deltas.
     await rm(join(w.root, "active.conf"));
     await symlink("style.css", join(w.root, "active.conf"));
     const retargeted = compareSnapshots(after, await captureSnapshot(w.root));
-    assert.equal(retargeted.status, "partial");
-    assert.ok(retargeted.issues.includes("unknown-endpoint"));
-    assert.ok(!retargeted.changes.some(c => c.path === "active.conf"));
+    assert.equal(retargeted.status, "complete");
+    assert.deepEqual(retargeted.changes[0]?.symlink, { before: "theme.conf", after: "style.css" });
+
     await rm(join(w.root, "active.conf"));
     const removedLink = compareSnapshots(after, await captureSnapshot(w.root));
-    assert.equal(removedLink.status, "partial", "link disappearance is not a proven deletion");
-    assert.ok(!removedLink.changes.some(c => c.path === "active.conf"));
+    assert.equal(removedLink.status, "complete");
+    assert.equal(removedLink.changes[0]?.kind, "deleted");
+    assert.deepEqual(removedLink.changes[0]?.symlink, { before: "theme.conf" });
+
     await w.write("active.conf", "now a regular file\n");
     const textLinkTransition = compareSnapshots(after, await captureSnapshot(w.root));
-    assert.equal(textLinkTransition.status, "partial");
-    assert.ok(!textLinkTransition.changes.some(c => c.path === "active.conf"));
-    await w.write("wallpaper.png", "text".repeat(300_000));
+    assert.equal(textLinkTransition.status, "complete");
+    assert.equal(textLinkTransition.changes[0]?.kind, "modified");
+    assert.equal(textLinkTransition.changes[0]?.symlink?.before, "theme.conf");
+    assert.equal(textLinkTransition.changes[0]?.after?.toString(), "now a regular file\n");
+
+    // Genuinely oversized text (> maxFileBytes) still reports file-size-limit honestly.
+    await w.write("wallpaper.png", "text".repeat(defaultLimits.maxFileBytes / 4 + 10));
     const oversizedText = await captureSnapshot(w.root);
     assert.ok(oversizedText.issues.includes("file-size-limit"));
     assert.equal(compareSnapshots(after, oversizedText).status, "partial");
@@ -130,16 +164,18 @@ test("oversized PNG assets and internal links to captured text are scoped omissi
   } finally { await w.close(); }
 });
 
-test("uncaptured symlink targets and link races remain partial", async () => {
+test("internal symlinks to ignored targets stay safe while link races remain partial", async () => {
   const w = await workspace();
   let mocked: ReturnType<typeof mock.method> | undefined;
   try {
     await w.write("target.conf", "text\n");
     await symlink("target.conf", join(w.root, "active.conf"));
     await w.write(".gitignore", "target.conf\n");
-    const missing = await captureSnapshot(w.root);
-    assert.equal(missing.omitted.get("active.conf"), "unsupported-file-type");
-    assert.ok(missing.issues.includes("unsupported-file-type"));
+    const safeLink = await captureSnapshot(w.root);
+    assert.equal(safeLink.symlinks?.get("active.conf"), "target.conf");
+    assert.equal(safeLink.files.has("target.conf"), false, "ignored target is never read through symlink");
+    assert.deepEqual(safeLink.issues, []);
+
     await w.write(".gitignore", "");
     const original = fs.readlink;
     mocked = mock.method(fs, "readlink", async (...args: Parameters<typeof fs.readlink>) => {
@@ -317,4 +353,50 @@ test("linked worktree scope excludes sibling worktree and submodule contents", a
     await w.git("worktree", "remove", "--force", linked).catch(() => undefined);
     await w.close(); await parent.close();
   }
+});
+
+test("end-to-end filesystem renames (exact, edited, binary) and UTF-8 probe boundary classification", async () => {
+  const w = await workspace();
+  try {
+    await w.write("old.ts", "export const a = 1;\nexport const b = 2;\nexport const c = 3;\nexport const d = 4;\n");
+    await w.write("logo.png", Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3, 4]));
+    const before = await captureSnapshot(w.root);
+    assert.deepEqual(before.issues, []);
+
+    await rm(join(w.root, "old.ts"));
+    await w.write("renamed.ts", "export const a = 1;\nexport const b = 20;\nexport const c = 3;\nexport const d = 4;\n");
+    await rm(join(w.root, "logo.png"));
+    await w.write("brand.png", Buffer.from([137, 80, 78, 71, 13, 10, 26, 10, 1, 2, 3, 4]));
+    const after = await captureSnapshot(w.root);
+    const delta = compareSnapshots(before, after);
+    assert.equal(delta.status, "complete");
+    assert.equal(delta.changes.length, 2);
+
+    const view = createIterationView({
+      state: "individual",
+      window: {
+        id: { sessionId: "fixture", root: w.root, runtimeEpoch: "fixture", sequence: 1 },
+        status: "complete", attribution: "individual", inputCount: 1, before, after, delta,
+      },
+    });
+    const tsFile = view.files.find(f => f.path === "renamed.ts")!;
+    assert.equal(tsFile.kind, "renamed");
+    assert.equal(tsFile.previousPath, "old.ts");
+    assert.equal(tsFile.added, 1);
+    assert.equal(tsFile.removed, 1);
+
+    const binFile = view.files.find(f => f.path === "brand.png")!;
+    assert.equal(binFile.kind, "renamed");
+    assert.equal(binFile.previousPath, "logo.png");
+    assert.equal(binFile.isBinary, true);
+    assert.match(binFile.binarySummary ?? "", /PNG · 12 B/);
+
+    // Oversized UTF-8 text with a 4-byte emoji straddling byte 8192 must classify as text (file-size-limit), not binary.
+    const utf8Straddle = Buffer.concat([Buffer.from("a".repeat(8190)), Buffer.from("😀".repeat(200))]);
+    await w.write("utf8-large.txt", utf8Straddle);
+    const smallCap = await captureSnapshot(w.root, { maxFileBytes: 8_200 });
+    assert.equal(smallCap.binaries?.has("utf8-large.txt"), false);
+    assert.equal(smallCap.omitted.get("utf8-large.txt"), "file-size-limit");
+    assert.ok(smallCap.issues.includes("file-size-limit"));
+  } finally { await w.close(); }
 });

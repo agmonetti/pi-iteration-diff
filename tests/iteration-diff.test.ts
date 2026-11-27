@@ -125,10 +125,24 @@ test("small repeated-line cases reconstruct both endpoints and have minimal edit
   }
 });
 
-test("binary, invalid UTF-8 and missing endpoint contents never invent statistics", () => {
-  assertUnavailable(fileDiff(undefined, Buffer.from([0, 65])), /binario/);
-  assertUnavailable(fileDiff(Buffer.from([0xc3, 0x28]), "valid"), /UTF-8/);
-  assertUnavailable(fileDiff(undefined, Buffer.from([0xc0, 0xaf])), /UTF-8/);
+test("binary and non-UTF-8 deltas expose structured metadata while missing endpoints stay unavailable", () => {
+  const nulFile = fileDiff(undefined, Buffer.from([0, 65]));
+  assert.equal(nulFile.isBinary, true);
+  assert.match(nulFile.binarySummary ?? "", /binary · 2 B/);
+  assert.ok(nulFile.getRows().some(row => row.text.includes("Binary file created")));
+
+  const utf8Transition = fileDiff(Buffer.from([0xc3, 0x28]), "valid\n");
+  assert.equal(utf8Transition.isBinary, true);
+  assert.match(utf8Transition.binarySummary ?? "", /binary \(2 B\) → Text \(6 B\)/);
+  assert.equal(utf8Transition.added, 1);
+  assert.equal(utf8Transition.removed, 0);
+  assert.ok(utf8Transition.getRows().some(row => row.kind === "added" && row.text === "valid"));
+
+  const invalidOnly = fileDiff(undefined, Buffer.from([0xc0, 0xaf]));
+  assert.equal(invalidOnly.isBinary, true);
+  assert.equal(invalidOnly.added, undefined);
+  assert.equal(invalidOnly.removed, undefined);
+
   const missing: FileDelta = { path: "missing", kind: "modified", before: Buffer.from("old") };
   const window = captured(undefined, undefined, { delta: { status: "partial", changes: [missing], issues: [] } });
   assertUnavailable(createIterationView({ state: "unavailable", reason: "partial", window }).files[0], /falta contenido/);
@@ -189,23 +203,34 @@ test("file enumeration is capped without accessing omitted changes", () => {
   const window = captured(undefined, undefined, { delta: { status: "complete", changes, issues: [] } });
   const view = createIterationView({ state: "individual", window });
   assert.equal(view.files.length, iterationDiffLimits.files);
-  assert.match(view.notices.join(" "), /64 de 65/);
+  assert.match(view.notices.join(" "), new RegExp(`${iterationDiffLimits.files} de ${iterationDiffLimits.files + 1}`));
 });
 
 test("byte and line bounds accept exact boundaries and explicitly reject excess", () => {
-  assert.equal(fileDiff(undefined, "x".repeat(iterationDiffLimits.fileBytes)).added, 1);
-  assertUnavailable(fileDiff(undefined, "x".repeat(iterationDiffLimits.fileBytes + 1)), /1 MiB/);
-  const exact = fileDiff(undefined, "x\n".repeat(iterationDiffLimits.fileLines));
-  assert.equal(exact.added, iterationDiffLimits.fileLines);
-  assert.equal(exact.getRows().length, iterationDiffLimits.fileLines + 1);
-  assertUnavailable(fileDiff(undefined, "x\n".repeat(iterationDiffLimits.fileLines + 1)), /12000 líneas/);
-  for (const [content, pattern, count] of [["x".repeat(iterationDiffLimits.fileBytes), /2 MiB/, 2], ["x\n".repeat(iterationDiffLimits.fileLines), /16000 líneas/, 1]] as const) {
-    const after = snapshot(Object.fromEntries(Array.from({ length: count + 1 }, (_, i) => [`f${i}`, content])));
-    const view = createIterationView({ state: "individual", window: captured(snapshot({}), after) });
+  const smallLimits = { fileBytes: 1024 * 1024, bytes: 2 * 1024 * 1024, fileLines: 12_000, lines: 16_000 };
+  const viewWith = (before: Record<string, string>, after: Record<string, string>) =>
+    createIterationView({ state: "individual", window: captured(snapshot(before), snapshot(after)) }, smallLimits);
+  assert.equal(viewWith({}, { f: "x".repeat(smallLimits.fileBytes) }).files[0].added, 1);
+  assertUnavailable(viewWith({}, { f: "x".repeat(smallLimits.fileBytes + 1) }).files[0], /1 MiB/);
+  const exact = viewWith({}, { f: "x\n".repeat(smallLimits.fileLines) }).files[0];
+  assert.equal(exact.added, smallLimits.fileLines);
+  assert.equal(exact.getRows().length, smallLimits.fileLines + 1);
+  assertUnavailable(viewWith({}, { f: "x\n".repeat(smallLimits.fileLines + 1) }).files[0], /12000 líneas/);
+  for (const [content, pattern, count] of [["x".repeat(smallLimits.fileBytes), /2 MiB/, 2], ["x\n".repeat(smallLimits.fileLines), /16000 líneas/, 1]] as const) {
+    const after = Object.fromEntries(Array.from({ length: count + 1 }, (_, i) => [`f${i}`, content]));
+    const view = viewWith({}, after);
     assert.ok(view.files.slice(0, count).every(file => file.added !== undefined));
     assertUnavailable(view.files[count], pattern);
-    assert.ok(view.files.reduce((total, file) => total + file.getRows().length, 0) <= iterationDiffLimits.rows);
   }
+  // Verify default limits handle multi-MiB and 20,000-line files directly without falling back.
+  const largeOld = Array.from({ length: 20_000 }, (_, i) => `row-${i}-${"a".repeat(80)}\n`);
+  const largeNext = [...largeOld];
+  largeNext[50] = "edited-50\n";
+  largeNext[19_900] = "edited-19900\n";
+  const largeFile = fileDiff(largeOld.join(""), largeNext.join(""));
+  assert.equal(largeFile.added, 2);
+  assert.equal(largeFile.removed, 2);
+  assert.equal(largeFile.getRows().filter(row => row.kind === "hunk").length, 2);
 });
 
 test("large file with four dispersed edits yields exact hunks and line numbers", () => {
@@ -261,18 +286,89 @@ test("bounded large-file comparison matches an independent LCS on repeated lines
   }
 });
 
-test("LCS work bounds reject difficult files and the aggregate comparison budget is enforced", () => {
-  const old = Array.from({ length: 500 }, (_, i) => `old-${i}\n`).join("");
-  const next = Array.from({ length: 500 }, (_, i) => `new-${i}\n`).join("");
-  const accepted = fileDiff(old, next);
-  assert.equal(accepted.added, 500);
-  assert.equal(accepted.removed, 500);
-  assert.equal(accepted.getRows().length, 1001);
-  assertUnavailable(fileDiff(`${old}old-extra\n`, `${next}new-extra\n`), /250000/);
-  const before = snapshot(Object.fromEntries(Array.from({ length: 5 }, (_, i) => [`f${i}`, i === 4 ? "old\n" : old])));
-  const after = snapshot(Object.fromEntries(Array.from({ length: 5 }, (_, i) => [`f${i}`, i === 4 ? "new\n" : next])));
-  const view = createIterationView({ state: "individual", window: captured(before, after) });
-  assert.ok(view.files.slice(0, 4).every(file => file.added === 500));
-  assertUnavailable(view.files[4], /1000000/);
+test("full rewrites, large refactors and tight work budgets produce lossless diffs without falling back to unavailable", () => {
+  const old501 = Array.from({ length: 501 }, (_, i) => `old-${i}\n`).join("");
+  const next501 = Array.from({ length: 501 }, (_, i) => `new-${i}\n`).join("");
+  const rewrite = fileDiff(old501, next501);
+  assert.equal(rewrite.added, 501);
+  assert.equal(rewrite.removed, 501);
+  assert.equal(rewrite.notice, undefined);
+  assert.equal(rewrite.getRows().length, 1003);
+
+  // Large refactored file exceeding MYERS_EXACT_MAX_D triggers Patience anchoring + divide-and-conquer.
+  const bigOld: string[] = [];
+  const bigNext: string[] = [];
+  for (let block = 0; block < 10; block++) {
+    bigOld.push(`anchor-unique-${block}\n`);
+    bigNext.push(`anchor-unique-${block}\n`);
+    for (let i = 0; i < 200; i++) {
+      bigOld.push(`old-block-${block}-${i}\n`);
+      bigNext.push(`new-block-${block}-${i}\n`);
+    }
+  }
+  const refactored = fileDiff(bigOld.join(""), bigNext.join(""));
+  assert.equal(refactored.notice, undefined);
+  assert.equal(refactored.added, 2000);
+  assert.equal(refactored.removed, 2000);
+  const refRows = refactored.getRows();
+  assert.equal(refRows.filter(row => row.oldLine !== undefined && row.kind === "removed").length, 2000);
+  assert.equal(refRows.filter(row => row.newLine !== undefined && row.kind === "added").length, 2000);
+
+  // Even under a tiny work budget, a chaotic diff degrades to lossless block hunks with exact line numbers.
+  const mixedOld = Array.from({ length: 60 }, (_, i) => (i % 5 === 0 ? `shared-${i}\n` : `old-${i}\n`));
+  const mixedNext = Array.from({ length: 60 }, (_, i) => (i % 5 === 0 ? `shared-${i}\n` : `new-${i}\n`));
+  const view = createIterationView(
+    { state: "individual", window: captured(snapshot({ f: mixedOld.join("") }), snapshot({ f: mixedNext.join("") })) },
+    { fileWork: 50, work: 50 },
+  );
+  assert.equal(view.files[0].notice, undefined);
+  const rows = view.files[0].getRows();
+  for (const row of rows) {
+    if (row.oldLine !== undefined) assert.equal(`${row.text}\n`, mixedOld[row.oldLine - 1]);
+    if (row.newLine !== undefined) assert.equal(`${row.text}\n`, mixedNext[row.newLine - 1]);
+  }
   assert.match(view.notices.join(" "), /Límites del visor/);
+});
+
+test("renames and symlinks produce structured diff entries instead of delete+create or partial notices", () => {
+  const before = snapshot({ "src/old.ts": "line1\nline2\nline3\nline4\n" }, {
+    symlinks: new Map([["active.conf", "theme-a.conf"]]),
+  });
+  const after = snapshot({ "src/new.ts": "line1\nline2\nline3-edited\nline4\n" }, {
+    symlinks: new Map([["active.conf", "theme-b.conf"]]),
+  });
+  const view = createIterationView({ state: "individual", window: captured(before, after) });
+  assert.equal(view.files.length, 2);
+  const sym = view.files.find(f => f.path === "active.conf")!;
+  assert.equal(sym.kind, "modified");
+  assert.equal(sym.added, 1);
+  assert.equal(sym.removed, 1);
+  assert.ok(sym.getRows().some(row => row.kind === "removed" && row.text === "symlink -> theme-a.conf"));
+  assert.ok(sym.getRows().some(row => row.kind === "added" && row.text === "symlink -> theme-b.conf"));
+
+  const ren = view.files.find(f => f.path === "src/new.ts")!;
+  assert.equal(ren.kind, "renamed");
+  assert.equal(ren.previousPath, "src/old.ts");
+  assert.equal(ren.added, 1);
+  assert.equal(ren.removed, 1);
+});
+
+test("linear-space Myers handles large repeated-line diffs without unique anchors losslessly", () => {
+  // Every shared line repeats, so patienceAnchors returns [] and findMiddleSnake runs.
+  const old: string[] = [];
+  const next: string[] = [];
+  for (let i = 0; i < 900; i++) {
+    old.push(`shared-${i % 3}\n`, `old-only-${i % 5}\n`);
+    next.push(`shared-${i % 3}\n`, `new-only-${i % 5}\n`);
+  }
+  const file = fileDiff(old.join(""), next.join(""));
+  assert.equal(file.notice, undefined);
+  assert.equal(file.added, 900);
+  assert.equal(file.removed, 900);
+  const rows = file.getRows();
+  assert.ok(rows.length > 0);
+  for (const row of rows) {
+    if (row.oldLine !== undefined) assert.equal(`${row.text}\n`, old[row.oldLine - 1]);
+    if (row.newLine !== undefined) assert.equal(`${row.text}\n`, next[row.newLine - 1]);
+  }
 });

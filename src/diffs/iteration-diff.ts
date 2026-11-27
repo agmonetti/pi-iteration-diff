@@ -1,6 +1,7 @@
+import { createHash } from "node:crypto";
 import { TextDecoder } from "node:util";
 import type { CaptureState, CapturedWindow } from "../lifecycle/iteration-capture.js";
-import type { FileDelta } from "../snapshots/model.js";
+import { detectBinaryFormat, type BinaryEntry, type FileDelta } from "../snapshots/model.js";
 
 export interface IterationView {
   readonly key: string;
@@ -11,7 +12,11 @@ export interface IterationView {
 
 export interface DiffFile {
   readonly path: string;
-  readonly kind: "created" | "modified" | "deleted";
+  readonly previousPath?: string;
+  readonly similarity?: number;
+  readonly kind: "created" | "modified" | "deleted" | "renamed";
+  readonly isBinary?: boolean;
+  readonly binarySummary?: string;
   readonly added?: number;
   readonly removed?: number;
   readonly notice?: string;
@@ -25,30 +30,71 @@ export interface DiffRow {
   readonly newLine?: number;
 }
 
-/** Endpoints share input limits. Merged hunks never repeat lines, bounding cached output to 2*lines + 2*files rows. */
-export const iterationDiffLimits = Object.freeze({
-  files: 64,
-  fileBytes: 1024 * 1024,
-  bytes: 2 * 1024 * 1024,
-  fileLines: 12_000,
-  lines: 16_000,
-  fileWork: 250_000,
-  work: 1_000_000,
+export interface IterationDiffLimits {
+  readonly files: number;
+  readonly fileBytes: number;
+  readonly bytes: number;
+  readonly fileLines: number;
+  readonly lines: number;
+  readonly fileWork: number;
+  readonly work: number;
+  readonly context: number;
+  readonly rows: number;
+}
+
+/** Generous safety bounds; difficult files degrade to lossless block hunks instead of failing. */
+export const iterationDiffLimits: Readonly<IterationDiffLimits> = Object.freeze({
+  files: 500,
+  fileBytes: 16 * 1024 * 1024,
+  bytes: 128 * 1024 * 1024,
+  fileLines: 200_000,
+  lines: 500_000,
+  fileWork: 4_000_000,
+  work: 20_000_000,
   context: 3,
-  rows: 32_128,
+  rows: 500_000,
 });
 
-const limitsNotice = "Límites del visor: 64 archivos; 1 MiB y 12000 líneas por archivo (ambos extremos); " +
-  "2 MiB y 16000 líneas en total; 250000 celdas LCS por archivo y 1000000 en total; " +
-  "salida máxima de 32128 filas; contexto de 3 líneas.";
+const MYERS_EXACT_MAX_D = 500;
 const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+
 interface Budget { bytes: number; lines: number; work: number }
 interface TextPair { old: readonly string[]; next: readonly string[]; prefix: number; suffix: number }
+type EditKind = "context" | "added" | "removed";
+interface Edit { kind: EditKind; token: string; oldLine: number; newLine: number }
+
+function formatLimitsNotice(limits: IterationDiffLimits): string {
+  const fileMiB = Math.round(limits.fileBytes / (1024 * 1024));
+  const totalMiB = Math.round(limits.bytes / (1024 * 1024));
+  return `Límites del visor: ${limits.files} archivos; ${fileMiB} MiB y ${limits.fileLines} líneas por archivo (ambos extremos); ` +
+    `${totalMiB} MiB y ${limits.lines} líneas en total; salida máxima de ${limits.rows} filas; contexto de ${limits.context} líneas.`;
+}
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`;
+  return `${(bytes / (1024 * 1024)).toFixed(2)} MiB`;
+}
+
+function formatSignedBytes(delta: number): string {
+  const sign = delta > 0 ? "+" : delta < 0 ? "-" : "";
+  return `${sign}${formatBytes(Math.abs(delta))}`;
+}
+
+function shortHash(sha256?: string): string {
+  return sha256 ? sha256.slice(0, 12) : "unhashed";
+}
 
 function unavailable(file: FileDelta, notice: string): DiffFile {
   let rows: readonly DiffRow[] | undefined;
-  return { path: file.path, kind: file.kind, notice,
-    getRows: () => rows ??= [{ kind: "notice", text: notice }] };
+  return {
+    path: file.path,
+    ...(file.previousPath ? { previousPath: file.previousPath } : {}),
+    ...(file.similarity !== undefined ? { similarity: file.similarity } : {}),
+    kind: file.kind,
+    notice,
+    getRows: () => rows ??= [{ kind: "notice", text: notice }],
+  };
 }
 
 /** Tokens include LF and retain CR/BOM, so EOL-only byte changes are real changes. */
@@ -78,122 +124,310 @@ function matchingEdges(old: readonly string[], next: readonly string[]): TextPai
   return { old, next, prefix, suffix };
 }
 
-/** Statistics only: no edit script, content rows or hunks exist while collapsed. */
-function commonLines(pair: TextPair): number {
-  const { old, next, prefix, suffix } = pair;
-  const n = old.length - prefix - suffix;
-  const m = next.length - prefix - suffix;
-  if (!n || !m) return prefix + suffix;
-  let previous = new Uint16Array(m + 1);
-  let current = new Uint16Array(m + 1);
-  for (let i = 0; i < n; i++) {
-    for (let j = 0; j < m; j++) {
-      current[j + 1] = old[prefix + i] === next[prefix + j] ? previous[j] + 1 :
-        Math.max(previous[j + 1], current[j]);
-    }
-    const swap = previous;
-    previous = current;
-    current = swap;
-    current[0] = 0;
-  }
-  return prefix + suffix + previous[m];
-}
+interface WorkCounter { remaining: number }
 
-interface Edit { kind: "context" | "added" | "removed"; token: string; oldLine: number; newLine: number }
+/** Fast exact Int32Array Myers for bounded edit distances (guarantees minimal edit script). */
+function myersExact(
+  a: Int32Array, aStart: number, n: number,
+  b: Int32Array, bStart: number, m: number,
+  maxD: number, work: WorkCounter,
+): EditKind[] | undefined {
+  const limitD = Math.min(maxD, n + m);
+  const offset = limitD;
+  const v = new Int32Array(2 * limitD + 1);
+  const trace: Int32Array[] = [];
+  let distance = -1;
 
-/** Bounded shortest edit path for large unchanged spans between dispersed edits. */
-function boundedMyers(pair: TextPair, limit: number): { script: Edit[]; work: number } | undefined {
-  const { old, next, prefix, suffix } = pair;
-  const n = old.length - prefix - suffix, m = next.length - prefix - suffix;
-  const trace: Map<number, number>[] = [];
-  let previous = new Map<number, number>([[1, 0]]);
-  let work = 0, distance = -1;
-  outer: for (let d = 0; d <= n + m; d++) {
-    trace.push(previous);
-    const current = new Map<number, number>();
+  outer: for (let d = 0; d <= limitD; d++) {
     for (let k = -d; k <= d; k += 2) {
-      if (++work > limit) return;
-      let x = k === -d || (k !== d && (previous.get(k - 1) ?? -1) < (previous.get(k + 1) ?? -1))
-        ? previous.get(k + 1)! : previous.get(k - 1)! + 1;
-      let y = x - k;
-      while (x < n && y < m) {
-        if (++work > limit) return;
-        if (old[prefix + x] !== next[prefix + y]) break;
-        x++; y++;
+      if (--work.remaining < 0) return undefined;
+      let x: number;
+      if (d === 0) {
+        x = 0;
+      } else if (k === -d || (k !== d && v[offset + k - 1]! < v[offset + k + 1]!)) {
+        x = v[offset + k + 1]!;
+      } else {
+        x = v[offset + k - 1]! + 1;
       }
-      current.set(k, x);
-      if (x >= n && y >= m) { distance = d; break outer; }
+      let y = x - k;
+      while (x < n && y < m && a[aStart + x] === b[bStart + y]) {
+        x++;
+        y++;
+        if (--work.remaining < 0) return undefined;
+      }
+      v[offset + k] = x;
+      if (x >= n && y >= m) {
+        trace.push(v.slice(offset - d, offset + d + 1));
+        distance = d;
+        break outer;
+      }
     }
-    previous = current;
+    trace.push(v.slice(offset - d, offset + d + 1));
   }
-  if (distance < 0) return;
-  const reverse: Edit["kind"][] = [];
-  let x = n, y = m;
-  for (let d = distance; d >= 0; d--) {
-    const v = trace[d], k = x - y;
-    const previousK = k === -d || (k !== d && (v.get(k - 1) ?? -1) < (v.get(k + 1) ?? -1)) ? k + 1 : k - 1;
-    const previousX = v.get(previousK) ?? 0, previousY = previousX - previousK;
-    while (x > previousX && y > previousY) { reverse.push("context"); x--; y--; }
-    if (d > 0) {
-      if (x === previousX) { reverse.push("added"); y--; }
-      else { reverse.push("removed"); x--; }
-    }
+  if (distance < 0) return undefined;
+
+  const reverse: EditKind[] = [];
+  let x = n;
+  let y = m;
+  for (let d = distance; d > 0; d--) {
+    const prev = trace[d - 1]!;
+    const k = x - y;
+    const fromDown = k === -d || (k !== d && prev[k - 1 + (d - 1)]! < prev[k + 1 + (d - 1)]!);
+    const prevK = fromDown ? k + 1 : k - 1;
+    const prevX = prev[prevK + (d - 1)]!;
+    const prevY = prevX - prevK;
+    const midX = fromDown ? prevX : prevX + 1;
+    const midY = fromDown ? prevY + 1 : prevY;
+    while (x > midX && y > midY) { reverse.push("context"); x--; y--; }
+    reverse.push(fromDown ? "added" : "removed");
+    x = prevX;
+    y = prevY;
   }
-  const kinds: Edit["kind"][] = [
-    ...Array<Edit["kind"]>(prefix).fill("context"), ...reverse.reverse(),
-    ...Array<Edit["kind"]>(suffix).fill("context"),
-  ];
-  const script: Edit[] = [];
-  let i = 0, j = 0;
-  for (const kind of kinds) {
-    script.push({ kind, token: kind === "added" ? next[j] : old[i], oldLine: i + 1, newLine: j + 1 });
-    if (kind !== "added") i++;
-    if (kind !== "removed") j++;
-  }
-  return { script, work };
+  while (x > 0 && y > 0) { reverse.push("context"); x--; y--; }
+  return reverse.reverse();
 }
 
-/** Runs only on expansion. The matrix fits in at most ~0.51 MiB per invocation. */
-function edits(pair: TextPair): Edit[] {
+/** Longest Increasing Subsequence of unique common lines (Patience anchoring). */
+function patienceAnchors(
+  a: Int32Array, aStart: number, n: number,
+  b: Int32Array, bStart: number, m: number,
+): Array<{ a: number; b: number }> {
+  const aUnique = new Map<number, number>();
+  for (let i = 0; i < n; i++) {
+    const id = a[aStart + i]!;
+    aUnique.set(id, aUnique.has(id) ? -1 : i);
+  }
+  const bUnique = new Map<number, number>();
+  for (let j = 0; j < m; j++) {
+    const id = b[bStart + j]!;
+    const seen = aUnique.get(id);
+    if (seen === undefined || seen < 0) continue;
+    bUnique.set(id, bUnique.has(id) ? -1 : j);
+  }
+  const pairs: Array<{ a: number; b: number }> = [];
+  for (let i = 0; i < n; i++) {
+    const id = a[aStart + i]!;
+    if (aUnique.get(id) !== i) continue;
+    const bj = bUnique.get(id);
+    if (bj !== undefined && bj >= 0) pairs.push({ a: i, b: bj });
+  }
+  if (pairs.length === 0) return [];
+  // O(U log U) patience LIS on pairs[idx].b
+  const tails: number[] = [];
+  const prev = new Int32Array(pairs.length).fill(-1);
+  for (let i = 0; i < pairs.length; i++) {
+    const val = pairs[i]!.b;
+    let lo = 0;
+    let hi = tails.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (pairs[tails[mid]!]!.b < val) lo = mid + 1;
+      else hi = mid;
+    }
+    if (lo > 0) prev[i] = tails[lo - 1]!;
+    tails[lo] = i;
+  }
+  const result: Array<{ a: number; b: number }> = [];
+  for (let idx = tails[tails.length - 1]!; idx >= 0; idx = prev[idx]!) {
+    result.push(pairs[idx]!);
+  }
+  return result.reverse();
+}
+
+function hasCommonElement(a: Int32Array, aStart: number, n: number, b: Int32Array, bStart: number, m: number): boolean {
+  const seen = new Set<number>();
+  if (n <= m) {
+    for (let i = 0; i < n; i++) seen.add(a[aStart + i]!);
+    for (let j = 0; j < m; j++) if (seen.has(b[bStart + j]!)) return true;
+  } else {
+    for (let j = 0; j < m; j++) seen.add(b[bStart + j]!);
+    for (let i = 0; i < n; i++) if (seen.has(a[aStart + i]!)) return true;
+  }
+  return false;
+}
+
+interface Snake { sx: number; sy: number; ex: number; ey: number }
+
+/** Myers (1986) linear-space middle snake for large edit distances. */
+function findMiddleSnake(
+  a: Int32Array, aStart: number, n: number,
+  b: Int32Array, bStart: number, m: number,
+  work: WorkCounter,
+): Snake | undefined {
+  const delta = n - m;
+  const odd = (delta & 1) !== 0;
+  const maxD = Math.ceil((n + m) / 2);
+  const offset = maxD + 1;
+  const vf = new Int32Array(2 * maxD + 3);
+  const vb = new Int32Array(2 * maxD + 3);
+
+  for (let d = 0; d <= maxD; d++) {
+    for (let k = -d; k <= d; k += 2) {
+      if (--work.remaining < 0) return undefined;
+      let x: number;
+      if (d === 0) x = 0;
+      else if (k === -d || (k !== d && vf[offset + k - 1]! < vf[offset + k + 1]!)) x = vf[offset + k + 1]!;
+      else x = vf[offset + k - 1]! + 1;
+      const sx = x;
+      let y = x - k;
+      const sy = y;
+      while (x < n && y < m && a[aStart + x] === b[bStart + y]) {
+        x++;
+        y++;
+        if (--work.remaining < 0) return undefined;
+      }
+      vf[offset + k] = x;
+      const c = delta - k;
+      if (odd && c >= -(d - 1) && c <= d - 1 && x + vb[offset + c]! >= n) {
+        return { sx, sy, ex: x, ey: y };
+      }
+    }
+    for (let c = -d; c <= d; c += 2) {
+      if (--work.remaining < 0) return undefined;
+      let rx: number;
+      if (d === 0) rx = 0;
+      else if (c === -d || (c !== d && vb[offset + c - 1]! < vb[offset + c + 1]!)) rx = vb[offset + c + 1]!;
+      else rx = vb[offset + c - 1]! + 1;
+      const startRx = rx;
+      let ry = rx - c;
+      const startRy = ry;
+      while (rx < n && ry < m && a[aStart + n - 1 - rx] === b[bStart + m - 1 - ry]) {
+        rx++;
+        ry++;
+        if (--work.remaining < 0) return undefined;
+      }
+      vb[offset + c] = rx;
+      const k = delta - c;
+      if (!odd && k >= -d && k <= d && vf[offset + k]! + rx >= n) {
+        return { sx: n - rx, sy: m - ry, ex: n - startRx, ey: m - startRy };
+      }
+    }
+  }
+  return undefined;
+}
+
+function emitBlock(out: EditKind[], removed: number, added: number): void {
+  for (let i = 0; i < removed; i++) out.push("removed");
+  for (let j = 0; j < added; j++) out.push("added");
+}
+
+function diffRange(
+  a: Int32Array, aStart: number, n: number,
+  b: Int32Array, bStart: number, m: number,
+  work: WorkCounter, out: EditKind[], allowPatience: boolean,
+): void {
+  let pre = 0;
+  while (pre < n && pre < m && a[aStart + pre] === b[bStart + pre]) pre++;
+  let suf = 0;
+  while (suf < n - pre && suf < m - pre && a[aStart + n - 1 - suf] === b[bStart + m - 1 - suf]) suf++;
+
+  for (let i = 0; i < pre; i++) out.push("context");
+  const midA = aStart + pre;
+  const midN = n - pre - suf;
+  const midB = bStart + pre;
+  const midM = m - pre - suf;
+
+  if (midN === 0) {
+    for (let j = 0; j < midM; j++) out.push("added");
+  } else if (midM === 0) {
+    for (let i = 0; i < midN; i++) out.push("removed");
+  } else if (!hasCommonElement(a, midA, midN, b, midB, midM)) {
+    emitBlock(out, midN, midM);
+  } else {
+    const exact = myersExact(a, midA, midN, b, midB, midM, Math.min(MYERS_EXACT_MAX_D, midN + midM), work);
+    if (exact) {
+      for (const kind of exact) out.push(kind);
+    } else if (work.remaining <= 0) {
+      emitBlock(out, midN, midM);
+    } else {
+      const anchors = allowPatience ? patienceAnchors(a, midA, midN, b, midB, midM) : [];
+      if (anchors.length > 0) {
+        let ai = 0;
+        let bi = 0;
+        for (const anchor of anchors) {
+          diffRange(a, midA + ai, anchor.a - ai, b, midB + bi, anchor.b - bi, work, out, true);
+          out.push("context");
+          ai = anchor.a + 1;
+          bi = anchor.b + 1;
+        }
+        diffRange(a, midA + ai, midN - ai, b, midB + bi, midM - bi, work, out, true);
+      } else {
+        const snake = findMiddleSnake(a, midA, midN, b, midB, midM, work);
+        if (!snake || (snake.sx === 0 && snake.sy === 0 && snake.ex === 0 && snake.ey === 0) ||
+            (snake.sx === midN && snake.sy === midM && snake.ex === midN && snake.ey === midM)) {
+          emitBlock(out, midN, midM);
+        } else {
+          diffRange(a, midA, snake.sx, b, midB, snake.sy, work, out, false);
+          for (let k = snake.sx; k < snake.ex; k++) out.push("context");
+          diffRange(a, midA + snake.ex, midN - snake.ex, b, midB + snake.ey, midM - snake.ey, work, out, false);
+        }
+      }
+    }
+  }
+
+  for (let i = 0; i < suf; i++) out.push("context");
+}
+
+/** Intern lines to Int32Array and compute an exact or lossless edit script. */
+function computeEditScript(pair: TextPair, budget: Budget, limits: IterationDiffLimits): Edit[] {
   const { old, next, prefix, suffix } = pair;
   const n = old.length - prefix - suffix;
   const m = next.length - prefix - suffix;
-  const stride = m + 1;
-  const matrix = n && m ? new Uint16Array((n + 1) * stride) : undefined;
-  if (matrix) {
-    for (let i = n - 1; i >= 0; i--) {
-      for (let j = m - 1; j >= 0; j--) {
-        matrix[i * stride + j] = old[prefix + i] === next[prefix + j] ?
-          matrix[(i + 1) * stride + j + 1] + 1 :
-          Math.max(matrix[(i + 1) * stride + j], matrix[i * stride + j + 1]);
-      }
+  const kinds: EditKind[] = [];
+
+  for (let i = 0; i < prefix; i++) kinds.push("context");
+  if (n === 0) {
+    for (let j = 0; j < m; j++) kinds.push("added");
+  } else if (m === 0) {
+    for (let i = 0; i < n; i++) kinds.push("removed");
+  } else {
+    const intern = new Map<string, number>();
+    let nextId = 0;
+    const a = new Int32Array(n);
+    for (let i = 0; i < n; i++) {
+      const token = old[prefix + i]!;
+      let id = intern.get(token);
+      if (id === undefined) { id = nextId++; intern.set(token, id); }
+      a[i] = id;
+    }
+    const aUniqueCount = nextId;
+    const b = new Int32Array(m);
+    let hasCommon = false;
+    for (let j = 0; j < m; j++) {
+      const token = next[prefix + j]!;
+      let id = intern.get(token);
+      if (id === undefined) { id = nextId++; intern.set(token, id); }
+      else if (id < aUniqueCount) hasCommon = true;
+      b[j] = id;
+    }
+    if (!hasCommon) {
+      emitBlock(kinds, n, m);
+    } else {
+      const startBudget = Math.min(limits.fileWork, budget.work);
+      const work: WorkCounter = { remaining: startBudget };
+      diffRange(a, 0, n, b, 0, m, work, kinds, true);
+      budget.work = Math.max(0, budget.work - (startBudget - Math.max(0, work.remaining)));
     }
   }
-  const result: Edit[] = [];
+  for (let i = 0; i < suffix; i++) kinds.push("context");
+
+  const script: Edit[] = [];
   let i = 0;
   let j = 0;
-  const push = (kind: Edit["kind"]): void => {
-    result.push({ kind, token: kind === "added" ? next[j] : old[i], oldLine: i + 1, newLine: j + 1 });
+  for (const kind of kinds) {
+    script.push({ kind, token: kind === "added" ? next[j]! : old[i]!, oldLine: i + 1, newLine: j + 1 });
     if (kind !== "added") i++;
     if (kind !== "removed") j++;
-  };
-  while (i < prefix) push("context");
-  while (i < old.length - suffix || j < next.length - suffix) {
-    if (i < old.length - suffix && j < next.length - suffix && old[i] === next[j]) push("context");
-    else if (i < old.length - suffix && (j === next.length - suffix || !matrix ||
-      matrix[(i - prefix + 1) * stride + j - prefix] >= matrix[(i - prefix) * stride + j - prefix + 1])) push("removed");
-    else push("added");
   }
-  while (i < old.length) push("context");
-  return result;
+  return script;
 }
 
-function unifiedRows(pair: TextPair, script = edits(pair)): readonly DiffRow[] {
+function unifiedRows(script: readonly Edit[], context: number): readonly DiffRow[] {
   const ranges: { start: number; end: number }[] = [];
   for (let index = 0; index < script.length; index++) {
-    if (script[index].kind === "context") continue;
-    const start = Math.max(0, index - iterationDiffLimits.context);
-    const end = Math.min(script.length, index + iterationDiffLimits.context + 1);
+    if (script[index]!.kind === "context") continue;
+    const start = Math.max(0, index - context);
+    const end = Math.min(script.length, index + context + 1);
     const previous = ranges.at(-1);
     if (previous && start <= previous.end) previous.end = Math.max(previous.end, end);
     else ranges.push({ start, end });
@@ -203,69 +437,266 @@ function unifiedRows(pair: TextPair, script = edits(pair)): readonly DiffRow[] {
     let oldCount = 0;
     let newCount = 0;
     for (let index = start; index < end; index++) {
-      if (script[index].kind !== "added") oldCount++;
-      if (script[index].kind !== "removed") newCount++;
+      if (script[index]!.kind !== "added") oldCount++;
+      if (script[index]!.kind !== "removed") newCount++;
     }
-    const first = script[start];
+    const first = script[start]!;
     const oldStart = first.oldLine - (oldCount === 0 ? 1 : 0);
     const newStart = first.newLine - (newCount === 0 ? 1 : 0);
     result.push({ kind: "hunk", text: `@@ -${oldStart},${oldCount} +${newStart},${newCount} @@` });
     for (let index = start; index < end; index++) {
-      const edit = script[index];
+      const edit = script[index]!;
       const terminated = edit.token.endsWith("\n");
-      result.push({ kind: edit.kind, text: terminated ? edit.token.slice(0, -1) : edit.token,
+      result.push({
+        kind: edit.kind,
+        text: terminated ? edit.token.slice(0, -1) : edit.token,
         ...(edit.kind !== "added" ? { oldLine: edit.oldLine } : {}),
-        ...(edit.kind !== "removed" ? { newLine: edit.newLine } : {}) });
+        ...(edit.kind !== "removed" ? { newLine: edit.newLine } : {}),
+      });
       if (!terminated) result.push({ kind: "notice", text: "\\ Sin salto de línea al final del archivo" });
     }
   }
   return result;
 }
 
-function createFile(file: FileDelta, budget: Budget): DiffFile {
-  if ((file.kind !== "created" && !file.before) || (file.kind !== "deleted" && !file.after)) {
+function binaryFromBuffer(buf: Buffer): BinaryEntry {
+  return {
+    size: buf.length,
+    sha256: createHash("sha256").update(buf).digest("hex"),
+    format: detectBinaryFormat(buf) ?? "binary",
+  };
+}
+
+function isBinaryBuffer(buf: Buffer): boolean {
+  if (buf.includes(0)) return true;
+  try { decoder.decode(buf); return false; } catch { return true; }
+}
+
+function createBinaryFile(
+  file: FileDelta,
+  beforeBin: BinaryEntry | undefined,
+  afterBin: BinaryEntry | undefined,
+  textSide: { side: "before" | "after"; buf: Buffer } | undefined,
+  budget: Budget,
+  limits: IterationDiffLimits,
+): DiffFile {
+  const renamed = file.kind === "renamed" && file.previousPath;
+  let binarySummary: string;
+  const metaRows: DiffRow[] = [];
+
+  if (textSide) {
+    const bin = beforeBin ?? afterBin!;
+    const textBytes = formatBytes(textSide.buf.length);
+    if (textSide.side === "after") {
+      binarySummary = `${bin.format} (${formatBytes(bin.size)}) → Text (${textBytes})`;
+      metaRows.push({ kind: "notice", text: `Binary file (${bin.format}, ${formatBytes(bin.size)}, SHA-256 ${shortHash(bin.sha256)}) replaced with text (${textBytes}).` });
+    } else {
+      binarySummary = `Text (${textBytes}) → ${bin.format} (${formatBytes(bin.size)})`;
+      metaRows.push({ kind: "notice", text: `Text file (${textBytes}) replaced with binary (${bin.format}, ${formatBytes(bin.size)}, SHA-256 ${shortHash(bin.sha256)}).` });
+    }
+    let textLines: string[] | undefined;
+    if (textSide.buf.length <= limits.fileBytes && textSide.buf.length <= budget.bytes) {
+      try {
+        textLines = lines(decoder.decode(textSide.buf), Math.min(limits.fileLines, budget.lines));
+      } catch { textLines = undefined; }
+    }
+    if (textLines) {
+      budget.bytes -= textSide.buf.length;
+      budget.lines -= textLines.length;
+      const added = textSide.side === "after" ? textLines.length : 0;
+      const removed = textSide.side === "before" ? textLines.length : 0;
+      let rows: readonly DiffRow[] | undefined;
+      return {
+        path: file.path,
+        ...(file.previousPath ? { previousPath: file.previousPath } : {}),
+        ...(file.similarity !== undefined ? { similarity: file.similarity } : {}),
+        kind: file.kind,
+        isBinary: true,
+        binarySummary,
+        added,
+        removed,
+        getRows: () => rows ??= [
+          ...metaRows,
+          ...unifiedRows(
+            textLines.map((token, idx) => ({
+              kind: textSide.side === "after" ? "added" as const : "removed" as const,
+              token,
+              oldLine: idx + 1,
+              newLine: idx + 1,
+            })),
+            limits.context,
+          ),
+        ],
+      };
+    }
+  } else if (beforeBin && afterBin) {
+    const fmt = beforeBin.format === afterBin.format ? beforeBin.format : `${beforeBin.format} → ${afterBin.format}`;
+    if (renamed && file.similarity === 100) {
+      binarySummary = `${fmt} · ${formatBytes(afterBin.size)}`;
+      metaRows.push({ kind: "notice", text: `Renamed binary file (100%): ${file.previousPath} → ${file.path}` });
+      metaRows.push({ kind: "notice", text: `Format: ${fmt} · Size: ${formatBytes(afterBin.size)} · SHA-256: ${shortHash(afterBin.sha256)}` });
+    } else {
+      binarySummary = `${fmt} · ${formatBytes(beforeBin.size)} → ${formatBytes(afterBin.size)}`;
+      metaRows.push({ kind: "notice", text: `Binary file modified (${fmt})` });
+      metaRows.push({ kind: "notice", text: `Size: ${formatBytes(beforeBin.size)} → ${formatBytes(afterBin.size)} (${formatSignedBytes(afterBin.size - beforeBin.size)})` });
+      metaRows.push({ kind: "notice", text: `SHA-256: ${shortHash(beforeBin.sha256)} → ${shortHash(afterBin.sha256)}` });
+    }
+  } else {
+    const bin = (beforeBin ?? afterBin)!;
+    const verb = beforeBin ? "deleted" : "created";
+    binarySummary = `${bin.format} · ${formatBytes(bin.size)}`;
+    metaRows.push({ kind: "notice", text: `Binary file ${verb} (${bin.format})` });
+    metaRows.push({ kind: "notice", text: `Size: ${formatBytes(bin.size)} · SHA-256: ${shortHash(bin.sha256)}` });
+  }
+
+  return {
+    path: file.path,
+    ...(file.previousPath ? { previousPath: file.previousPath } : {}),
+    ...(file.similarity !== undefined ? { similarity: file.similarity } : {}),
+    kind: file.kind,
+    isBinary: true,
+    binarySummary,
+    getRows: () => metaRows,
+  };
+}
+
+function createSymlinkFile(file: FileDelta, limits: IterationDiffLimits): DiffFile {
+  const beforeSym = file.symlink?.before;
+  const afterSym = file.symlink?.after;
+  const extra: DiffRow[] = [];
+
+  if (file.kind === "renamed" && file.similarity === 100 && beforeSym !== undefined && beforeSym === afterSym) {
+    const rows: readonly DiffRow[] = [
+      { kind: "notice", text: `Symlink renamed without target change (100%): ${file.previousPath} → ${file.path} (target: ${afterSym})` },
+    ];
+    return {
+      path: file.path,
+      ...(file.previousPath ? { previousPath: file.previousPath } : {}),
+      similarity: file.similarity,
+      kind: file.kind,
+      added: 0,
+      removed: 0,
+      getRows: () => rows,
+    };
+  }
+
+  const oldLines: string[] = [];
+  const nextLines: string[] = [];
+  if (beforeSym !== undefined) oldLines.push(`symlink -> ${beforeSym}\n`);
+  else if (file.before) {
+    extra.push({ kind: "notice", text: "Regular file replaced with symlink." });
+    if (!isBinaryBuffer(file.before)) {
+      const decoded = lines(decoder.decode(file.before), limits.fileLines);
+      if (decoded) oldLines.push(...decoded);
+    }
+  } else if (file.binary?.before) {
+    extra.push({ kind: "notice", text: `Binary file (${file.binary.before.format}, ${formatBytes(file.binary.before.size)}) replaced with symlink.` });
+  }
+
+  if (afterSym !== undefined) nextLines.push(`symlink -> ${afterSym}\n`);
+  else if (file.after) {
+    extra.push({ kind: "notice", text: "Symlink replaced with regular file." });
+    if (!isBinaryBuffer(file.after)) {
+      const decoded = lines(decoder.decode(file.after), limits.fileLines);
+      if (decoded) nextLines.push(...decoded);
+    }
+  } else if (file.binary?.after) {
+    extra.push({ kind: "notice", text: `Symlink replaced with binary file (${file.binary.after.format}, ${formatBytes(file.binary.after.size)}).` });
+  }
+
+  const script: Edit[] = [
+    ...oldLines.map((token, i) => ({ kind: "removed" as const, token, oldLine: i + 1, newLine: 1 })),
+    ...nextLines.map((token, j) => ({ kind: "added" as const, token, oldLine: 1, newLine: j + 1 })),
+  ];
+  let rows: readonly DiffRow[] | undefined;
+  return {
+    path: file.path,
+    ...(file.previousPath ? { previousPath: file.previousPath } : {}),
+    ...(file.similarity !== undefined ? { similarity: file.similarity } : {}),
+    kind: file.kind,
+    added: nextLines.length,
+    removed: oldLines.length,
+    getRows: () => rows ??= [...extra, ...unifiedRows(script, limits.context)],
+  };
+}
+
+function createFile(file: FileDelta, budget: Budget, limits: IterationDiffLimits): DiffFile {
+  if (file.symlink) return createSymlinkFile(file, limits);
+  if (file.binary) {
+    const textSide = file.before ? { side: "before" as const, buf: file.before }
+      : file.after ? { side: "after" as const, buf: file.after } : undefined;
+    return createBinaryFile(file, file.binary.before, file.binary.after, textSide, budget, limits);
+  }
+  const needsBefore = file.kind !== "created";
+  const needsAfter = file.kind !== "deleted";
+  if ((needsBefore && !file.before) || (needsAfter && !file.after)) {
     return unavailable(file, "Diff no disponible: falta contenido de un extremo de la captura.");
   }
+
+  // Raw binary Buffer fallback (e.g. direct FileDelta without precomputed binary metadata).
+  const beforeIsBin = file.before ? isBinaryBuffer(file.before) : false;
+  const afterIsBin = file.after ? isBinaryBuffer(file.after) : false;
+  if (beforeIsBin || afterIsBin) {
+    const beforeBin = beforeIsBin && file.before ? binaryFromBuffer(file.before) : undefined;
+    const afterBin = afterIsBin && file.after ? binaryFromBuffer(file.after) : undefined;
+    const textSide = !beforeIsBin && file.before ? { side: "before" as const, buf: file.before }
+      : !afterIsBin && file.after ? { side: "after" as const, buf: file.after } : undefined;
+    return createBinaryFile(file, beforeBin, afterBin, textSide, budget, limits);
+  }
+
+  // Exact text rename (100% identical bytes): zero diff work needed!
+  if (file.kind === "renamed" && file.before && file.after && file.before.equals(file.after)) {
+    const rows: readonly DiffRow[] = [
+      { kind: "notice", text: `File renamed without content changes (100%): ${file.previousPath} → ${file.path}` },
+    ];
+    return {
+      path: file.path,
+      ...(file.previousPath ? { previousPath: file.previousPath } : {}),
+      similarity: file.similarity ?? 100,
+      kind: file.kind,
+      added: 0,
+      removed: 0,
+      getRows: () => rows,
+    };
+  }
+
   const size = (file.before?.length ?? 0) + (file.after?.length ?? 0);
-  if (size > iterationDiffLimits.fileBytes) return unavailable(file, "Diff no disponible: límite de 1 MiB para ambos extremos del archivo.");
-  if (size > budget.bytes) return unavailable(file, "Diff no disponible: límite total de 2 MiB del visor.");
+  if (size > limits.fileBytes) {
+    return unavailable(file, `Diff no disponible: límite de ${Math.round(limits.fileBytes / (1024 * 1024))} MiB para ambos extremos del archivo.`);
+  }
+  if (size > budget.bytes) {
+    return unavailable(file, `Diff no disponible: límite total de ${Math.round(limits.bytes / (1024 * 1024))} MiB del visor.`);
+  }
   budget.bytes -= size;
-  let old: string[] | undefined;
-  let next: string[] | undefined;
-  const lineLimit = Math.min(iterationDiffLimits.fileLines, budget.lines);
-  if (file.before?.includes(0) || file.after?.includes(0)) return unavailable(file, "Contenido binario (NUL): diff textual no disponible.");
-  try {
-    old = file.before ? lines(decoder.decode(file.before), lineLimit) : [];
-    next = old ? (file.after ? lines(decoder.decode(file.after), lineLimit - old.length) : []) : undefined;
-  } catch {
-    return unavailable(file, "Contenido no válido como UTF-8: diff textual no disponible.");
+
+  const lineLimit = Math.min(limits.fileLines, budget.lines);
+  const old = file.before ? lines(decoder.decode(file.before), lineLimit) : [];
+  const next = old ? (file.after ? lines(decoder.decode(file.after), lineLimit - old.length) : []) : undefined;
+  if (!old || !next) {
+    return unavailable(file, budget.lines < limits.fileLines
+      ? `Diff no disponible: límite total de ${limits.lines} líneas del visor.`
+      : `Diff no disponible: límite de ${limits.fileLines} líneas por archivo.`);
   }
-  if (!old || !next) return unavailable(file, budget.lines < iterationDiffLimits.fileLines ?
-    "Diff no disponible: límite total de 16000 líneas del visor." : "Diff no disponible: límite de 12000 líneas por archivo.");
   budget.lines -= old.length + next.length;
+
   const pair = matchingEdges(old, next);
-  const work = (old.length - pair.prefix - pair.suffix) * (next.length - pair.prefix - pair.suffix);
-  if (work > iterationDiffLimits.fileWork) {
-    const limit = Math.min(iterationDiffLimits.fileWork, budget.work);
-    const result = boundedMyers(pair, limit);
-    if (!result) {
-      budget.work -= limit;
-      return unavailable(file, limit < iterationDiffLimits.fileWork ?
-        "Diff no disponible: límite total de 1000000 celdas de comparación." :
-        "Diff no disponible: límite de 250000 celdas de comparación por archivo.");
-    }
-    budget.work -= result.work;
-    const added = result.script.filter(edit => edit.kind === "added").length;
-    const removed = result.script.filter(edit => edit.kind === "removed").length;
-    const rows = unifiedRows(pair, result.script);
-    return { path: file.path, kind: file.kind, added, removed, getRows: () => rows };
+  const script = computeEditScript(pair, budget, limits);
+  let added = 0;
+  let removed = 0;
+  for (const edit of script) {
+    if (edit.kind === "added") added++;
+    else if (edit.kind === "removed") removed++;
   }
-  if (work > budget.work) return unavailable(file, "Diff no disponible: límite total de 1000000 celdas de comparación.");
-  budget.work -= work;
-  const common = commonLines(pair);
   let rows: readonly DiffRow[] | undefined;
-  return { path: file.path, kind: file.kind, added: next.length - common, removed: old.length - common,
-    getRows: () => rows ??= unifiedRows(pair) };
+  return {
+    path: file.path,
+    ...(file.previousPath ? { previousPath: file.previousPath } : {}),
+    ...(file.similarity !== undefined ? { similarity: file.similarity } : {}),
+    kind: file.kind,
+    added,
+    removed,
+    getRows: () => rows ??= unifiedRows(script, limits.context),
+  };
 }
 
 const reasonText: Readonly<Record<string, string>> = {
@@ -306,7 +737,8 @@ function windowNotices(window: CapturedWindow): string[] {
   return notices;
 }
 
-export function createIterationView(state: CaptureState): IterationView {
+export function createIterationView(state: CaptureState, customLimits?: Partial<IterationDiffLimits>): IterationView {
+  const limits: IterationDiffLimits = customLimits ? { ...iterationDiffLimits, ...customLimits } : iterationDiffLimits;
   if (state.state === "capturing") return { key: JSON.stringify([state.state, state.id.sessionId, state.id.root, state.id.runtimeEpoch, state.id.sequence]),
     title: "Capturando iteración", notices: ["Captura en curso; todavía no hay un diff final disponible."], files: [] };
   if (state.state === "unavailable" && !state.window) return { key: JSON.stringify([state.state, state.reason]),
@@ -317,13 +749,13 @@ export function createIterationView(state: CaptureState): IterationView {
     const reason = reasonText[state.reason] ?? `Captura no disponible: ${state.reason.slice(0, 256)}.`;
     if (!notices.includes(reason)) notices.push(reason);
   }
-  const budget: Budget = { bytes: iterationDiffLimits.bytes, lines: iterationDiffLimits.lines, work: iterationDiffLimits.work };
-  const files = window.delta.changes.slice(0, iterationDiffLimits.files).map(file => createFile(file, budget));
+  const budget: Budget = { bytes: limits.bytes, lines: limits.lines, work: limits.work };
+  const files = window.delta.changes.slice(0, limits.files).map(file => createFile(file, budget, limits));
   if (window.delta.changes.length > files.length) notices.push(`Límite de archivos: se muestran ${files.length} de ${window.delta.changes.length} cambios; el resto no se construye.`);
   if (!files.length) notices.push(window.status === "complete" && window.delta.status === "complete" &&
     window.before.enumerationComplete && window.after.enumerationComplete ? "Sin cambios netos observados en esta ventana." :
     "Sin cambios verificables en la captura disponible; no implica que la ventana esté vacía.");
-  notices.push(limitsNotice);
+  notices.push(formatLimitsNotice(limits));
   const title = window.attribution === "grouped" ? "Ventana agrupada · diff neto" :
     window.attribution === "unverified" ? "Ventana sin atribución individual verificada" :
     window.status === "complete" ? "Última iteración" : "Iteración · resultado no completo";

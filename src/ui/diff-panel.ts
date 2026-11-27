@@ -5,8 +5,8 @@ import {
 import type { DiffFile, DiffRow, IterationView } from "../diffs/iteration-diff.js";
 
 const MAX_FILES = 2_000;
-const MAX_FILE_ROWS = 2_000;
-const MAX_CONTENT_ROWS = 12_000;
+const MAX_FILE_ROWS = 25_000;
+const MAX_CONTENT_ROWS = 100_000;
 const MAX_NOTICES = 32;
 const MAX_TEXT_LENGTH = 16_384;
 /** Bound for whole-diff clipboard export; real iterations cap well below this. */
@@ -149,7 +149,16 @@ export function localizeNotice(text: string): string {
     return text.replace("Avisos de captura:", "Capture notices:");
   }
   if (text.startsWith("Límites del visor") || text.startsWith("Viewer limits")) {
-    return "Viewer limits: 64 files; 1 MiB and 12000 lines per file (both snapshots combined); 2 MiB and 16000 lines total; 32128 max rows; 3 context lines.";
+    return text
+      .replace("Límites del visor:", "Viewer limits:")
+      .replace("archivos;", "files;")
+      .replace("líneas por archivo (ambos extremos);", "lines per file (both snapshots combined);")
+      .replace("líneas en total;", "lines total;")
+      .replace("salida máxima de", "max output of")
+      .replace("filas;", "rows;")
+      .replace("contexto de", "context of")
+      .replace("líneas.", "lines.")
+      .replace(/\by\b/g, "and");
   }
   if (text.startsWith("Límite de archivos:") || text.startsWith("File limit:")) {
     return text.replace("Límite de archivos: se muestran", "File limit: showing")
@@ -159,24 +168,14 @@ export function localizeNotice(text: string): string {
   if (text.startsWith("Contenido no válido como UTF-8") || text.startsWith("Invalid UTF-8")) {
     return "Invalid UTF-8 content: textual diff unavailable.";
   }
-  if (text.startsWith("Diff no disponible: límite total de 16000 líneas")) {
-    return "Diff unavailable: 16,000 total lines viewer limit.";
-  }
-  if (text.startsWith("Diff no disponible: límite de 12000 líneas por archivo")) {
-    return "Diff unavailable: 12,000 lines per file limit (both snapshots combined).";
-  }
-  if (text.startsWith("Diff no disponible: límite de 1 MiB")) {
-    return "Diff unavailable: 1 MiB per file limit (both snapshots combined).";
-  }
-  if (text.startsWith("Diff no disponible: límite total de 2 MiB")) {
-    return "Diff unavailable: 2 MiB total viewer limit.";
-  }
-  if (text.startsWith("Diff no disponible: límite de 250000 celdas")) {
-    return "Diff unavailable: 250,000 comparison cells per file limit.";
-  }
-  if (text.startsWith("Diff no disponible: límite total de 1000000 celdas")) {
-    return "Diff unavailable: 1,000,000 total comparison cells limit.";
-  }
+  const totalLinesMatch = text.match(/^Diff no disponible: límite total de (\d+) líneas/);
+  if (totalLinesMatch) return `Diff unavailable: ${Number(totalLinesMatch[1]).toLocaleString("en-US")} total lines viewer limit.`;
+  const fileLinesMatch = text.match(/^Diff no disponible: límite de (\d+) líneas por archivo/);
+  if (fileLinesMatch) return `Diff unavailable: ${Number(fileLinesMatch[1]).toLocaleString("en-US")} lines per file limit (both snapshots combined).`;
+  const fileBytesMatch = text.match(/^Diff no disponible: límite de (\d+) MiB para ambos extremos/);
+  if (fileBytesMatch) return `Diff unavailable: ${fileBytesMatch[1]} MiB per file limit (both snapshots combined).`;
+  const totalBytesMatch = text.match(/^Diff no disponible: límite total de (\d+) MiB/);
+  if (totalBytesMatch) return `Diff unavailable: ${totalBytesMatch[1]} MiB total viewer limit.`;
   if (text.startsWith("No se observaron cambios") || text.startsWith("Sin cambios netos") || text.startsWith("No net changes")) {
     return "No net changes observed in this iteration.";
   }
@@ -692,7 +691,8 @@ export class DiffPanel extends VStack implements Component, Focusable {
         parts.push(min === max ? `new:${min}` : `new:${min}-${max}`);
       }
       const rangeStr = parts.length > 0 ? ` | ${parts.join(" | ")}` : "";
-      blocks.push(`[${file.path} | diff${rangeStr}]\n${lines.join("\n")}`);
+      const pathHeader = file.previousPath ? `${file.path} (renamed from ${file.previousPath})` : file.path;
+      blocks.push(`[${pathHeader} | diff${rangeStr}]\n${lines.join("\n")}`);
     }
     return blocks.length > 0 ? blocks.join("\n\n") : undefined;
   }
@@ -823,15 +823,19 @@ export class DiffPanel extends VStack implements Component, Focusable {
     } else {
       const hasAdded = this.view.files.some(f => f.added !== undefined);
       const hasRemoved = this.view.files.some(f => f.removed !== undefined);
+      const binaryCount = this.view.files.filter(f => f.isBinary).length;
       if (!hasAdded && !hasRemoved) {
-        line2Content = this.actions.style("dim", "stats unavailable");
+        line2Content = binaryCount > 0
+          ? this.actions.style("dim", `${binaryCount} binary ${binaryCount === 1 ? "file" : "files"}`)
+          : this.actions.style("dim", "stats unavailable");
       } else {
         const totalAdded = this.view.files.reduce((sum, f) => sum + (f.added ?? 0), 0);
         const totalRemoved = this.view.files.reduce((sum, f) => sum + (f.removed ?? 0), 0);
         const addStr = this.actions.style("added", `+${totalAdded}`);
         const sepStr = this.actions.style("dim", " / ");
         const delStr = this.actions.style("removed", `-${totalRemoved}`);
-        line2Content = `${addStr}${sepStr}${delStr}`;
+        const binSuffix = binaryCount > 0 ? this.actions.style("dim", ` · ${binaryCount} binary`) : "";
+        line2Content = `${addStr}${sepStr}${delStr}${binSuffix}`;
       }
     }
     const line2 = truncateToWidth(`${border} ${line2Content}`, width, "…");
@@ -987,14 +991,23 @@ export class DiffPanel extends VStack implements Component, Focusable {
     // 1. File Header (Line 1 of 2: Name, chevron, status badge, statistics)
     if (entry.kind === "file_header") {
       const { file } = entry;
-      const kind = { created: "A", modified: "M", deleted: "D" }[file.kind];
-      const kindRole = ({ created: "added", modified: "accent", deleted: "removed" } as const)[file.kind];
+      const kind = { created: "A", modified: "M", deleted: "D", renamed: "R" }[file.kind];
+      const kindRole = ({ created: "added", modified: "accent", deleted: "removed", renamed: "accent" } as const)[file.kind];
       const chevron = this.expanded.has(file.path) ? "▾" : "▸";
       const parts = file.path.split("/");
       const basename = parts[parts.length - 1] || file.path;
 
       let content: string;
-      if (file.added !== undefined && file.removed !== undefined) {
+      if (file.isBinary && file.binarySummary) {
+        const kindStyled = this.actions.style(kindRole, kind);
+        const markerPlain = `▏${active ? ">" : " "} `;
+        const badgeText = `[${file.binarySummary}]`;
+        const suffixPlain = ` ${kind} ${badgeText}`;
+        const avail = Math.max(4, width - visibleWidth(markerPlain) - visibleWidth(chevron) - 2 - visibleWidth(suffixPlain));
+        const displayName = truncatePath(safeText(basename), avail);
+        const name = this.actions.style("bold", displayName);
+        content = `${chevron} ${kindStyled} ${name} ${this.actions.style("dim", badgeText)}`;
+      } else if (file.added !== undefined && file.removed !== undefined) {
         const kindBadge = kind;
         const kindStyled = this.actions.style(kindRole, kindBadge);
         const addStr = this.actions.style("added", `+${file.added}`);
@@ -1032,7 +1045,23 @@ export class DiffPanel extends VStack implements Component, Focusable {
       const basename = parts[parts.length - 1] || file.path;
 
       let displayPath: string;
-      if (this.preferences.filePaths === "Filename") {
+      if (file.previousPath) {
+        const oldParts = file.previousPath.split("/");
+        const oldBase = oldParts[oldParts.length - 1] || file.previousPath;
+        if (this.preferences.filePaths === "Filename") {
+          displayPath = truncateToWidth(safeText(`${oldBase} → ${basename}`), avail, "…");
+        } else if (this.preferences.filePaths === "Full") {
+          displayPath = truncateToWidth(safeText(`${file.previousPath} → ${file.path}`), avail, "…");
+        } else {
+          const fullRename = safeText(`${file.previousPath} → ${file.path}`);
+          if (visibleWidth(fullRename) <= avail) {
+            displayPath = fullRename;
+          } else {
+            const half = Math.max(4, Math.floor((avail - 3) / 2));
+            displayPath = `${truncatePath(safeText(file.previousPath), half)} → ${truncatePath(safeText(file.path), Math.max(4, avail - 3 - half))}`;
+          }
+        }
+      } else if (this.preferences.filePaths === "Filename") {
         displayPath = truncateToWidth(safeText(basename), avail, "…");
       } else if (this.preferences.filePaths === "Full") {
         displayPath = truncateToWidth(safeText(file.path), avail, "…");

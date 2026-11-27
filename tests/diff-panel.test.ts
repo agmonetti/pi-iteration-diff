@@ -178,20 +178,59 @@ test("large expanded content is visibly bounded and only viewport text is read",
   const rows: DiffRow[] = Array.from({ length: 100_000 }, (_, index) => ({
     kind: "added", newLine: index + 1, get text() { textReads++; return `row-${index}`; },
   }));
-  const f = files(8, rows);
+  const f = files(6, rows);
   const p = panel().panel;
   p.setView(view(f.files));
-  for (let index = 0; index < 8; index++) { p.handleInput("\r"); p.handleInput("]"); }
-  assert.equal(f.calls[7], 0, "global cap avoids even asking for further expanded content");
+  for (let index = 0; index < 6; index++) { p.handleInput("\r"); p.handleInput("]"); }
+  assert.equal(f.calls[5], 0, "global cap avoids even asking for further expanded content");
   const before = textReads;
   p.render(100);
   assert.ok(textReads - before <= 22);
   p.handleInput("\x1b[F");
-  assert.ok(p.render(120).some(line => line.includes("global limit of 12000 rows")));
+  assert.ok(p.render(120).some(line => line.includes("global limit of 100000 rows")));
   p.handleInput("\x1b[H");
   p.handleInput("]");
   p.handleInput("\x1b[A");
-  assert.ok(p.render(160).some(line => line.includes("Diff truncated: 2000/100000")));
+  assert.ok(p.render(160).some(line => line.includes("Diff truncated: 25000/100000")));
+});
+
+test("renamed files and binary summaries render cleanly and preserve rename provenance in context", () => {
+  const p = panel().panel;
+  p.setView(view([
+    {
+      path: "src/new-name.ts",
+      previousPath: "src/old-name.ts",
+      similarity: 92,
+      kind: "renamed",
+      added: 1,
+      removed: 1,
+      getRows: () => [
+        { kind: "hunk", text: "@@ -1,1 +1,1 @@" },
+        { kind: "removed", text: "old()", oldLine: 1 },
+        { kind: "added", text: "renamed()", newLine: 1 },
+      ],
+    },
+    {
+      path: "assets/logo.png",
+      kind: "modified",
+      isBinary: true,
+      binarySummary: "PNG · 12.4 KiB → 14.1 KiB",
+      getRows: () => [
+        { kind: "notice", text: "Binary file modified (PNG)" },
+        { kind: "notice", text: "Size: 12.4 KiB → 14.1 KiB (+1.7 KiB)" },
+      ],
+    },
+  ]));
+  const rendered = p.render(120).map(stripTerminalSequences).join("\n");
+  assert.ok(rendered.includes("▸ R new-name.ts +1 / -1"));
+  assert.ok(rendered.includes("src/old-name.ts → src/new-name.ts"));
+  assert.ok(rendered.includes("▸ M logo.png [PNG · 12.4 KiB → 14.1 KiB]"));
+  assert.ok(rendered.includes("+1 / -1 · 1 binary"));
+  p.handleInput("\r");
+  p.handleInput("\x1b[B");
+  p.handleInput("\x1b[B");
+  const snippet = p.formatSelectedContext();
+  assert.ok(snippet?.includes("[src/new-name.ts (renamed from src/old-name.ts) | diff | old:1]"));
 });
 
 test("ANSI and control injection is removed from title, notices, paths and code; Unicode respects cells", () => {
@@ -208,7 +247,10 @@ test("ANSI and control injection is removed from title, notices, paths and code;
     const lines = p.render(width);
     assert.ok(lines.every(line => visibleWidth(line) <= width));
     // Pi's trusted truncation helper emits SGR resets even for plain text.
-    assert.ok(lines.every(line => !/[\x00-\x1f\x7f-\x9f\u202e]/.test(line.replaceAll(/\x1b\[[0-?]*[ -/]*[@-~]/g, ""))));
+    assert.ok(lines.every(line => ![...stripTerminalSequences(line)].some(ch => {
+      const cp = ch.codePointAt(0) ?? 0;
+      return cp <= 0x1f || (cp >= 0x7f && cp <= 0x9f) || cp === 0x202e;
+    })));
     assert.ok(!lines.some(line => line.includes("https://evil")));
   }
   const text = p.render(100).join("\n");
@@ -367,7 +409,7 @@ test("layout scales to 45% ratio on 90, 120, 160 and 200 columns preserving chat
   const terminal = new TestTerminal();
   const tui = new TuiAltScreen(terminal);
   const components = Array.from({ length: 4 }, () => new Container());
-  components.forEach(child => tui.addChild(child));
+  for (const child of components) tui.addChild(child);
   const native = new VStack([
     { component: new ScrollView(components[0]!, { primary: true, follow: "end" }), basis: 0, grow: 1 },
     new VStack(components.slice(1)),

@@ -9,6 +9,7 @@ import { initTheme, type ExtensionAPI, type ExtensionContext } from "@earendil-w
 import { Container, ScrollView, TuiAltScreen, VStack, stripTerminalSequences,
   type Component, type Terminal, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import iterationDiff from "../src/index.js";
+import { defaultLimits } from "../src/snapshots/capture.js";
 import { DEFAULT_SETTINGS, SETTINGS_ENTRY } from "../src/ui/diff-settings.js";
 import { DOCK_WIDTH_FILE } from "../src/ui/dock-width-store.js";
 import { ResizableDockRoot } from "../src/ui/layout-adapter.js";
@@ -186,12 +187,16 @@ test("already open dock remains open and refreshes after an empty iteration", as
   } finally { await f.close(); }
 });
 
-test("auto-open with oversized PNG and internal config link retains editor and draft", async () => {
+test("auto-open with oversized PNG/PDF/2MiB text and internal config link retains editor and draft", async () => {
   const f = await fixture(true);
   try {
     await writeFile(join(f.ctx.cwd, "wallpaper.png"), Buffer.concat([
       Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]), Buffer.alloc(1024 * 1024),
     ]));
+    await writeFile(join(f.ctx.cwd, "manual.pdf"), Buffer.concat([
+      Buffer.from("%PDF-1.7\n"), Buffer.alloc(defaultLimits.maxFileBytes + 128),
+    ]));
+    await writeFile(join(f.ctx.cwd, "large-doc.txt"), "x".repeat(2 * 1024 * 1024));
     await writeFile(join(f.ctx.cwd, "theme.conf"), "theme\n");
     await symlink("theme.conf", join(f.ctx.cwd, "active.conf"));
     await f.begin();
@@ -202,9 +207,9 @@ test("auto-open with oversized PNG and internal config link retains editor and d
     assert.equal(f.writes(), 0);
     assert.equal(f.draft(), "existing draft");
     await f.commands.get("diff")!.handler("", f.ctx);
-    await writeFile(join(f.ctx.cwd, "too-large.txt"), "x".repeat(1024 * 1024 + 1));
+    await writeFile(join(f.ctx.cwd, "too-large.txt"), "x".repeat(defaultLimits.maxFileBytes + 1));
     await f.begin(); await f.finish();
-    assert.equal(f.opens(), 1, "oversized text must still block opening");
+    assert.equal(f.opens(), 1, "oversized text above maxFileBytes must still block opening");
   } finally { await f.close(); }
 });
 
