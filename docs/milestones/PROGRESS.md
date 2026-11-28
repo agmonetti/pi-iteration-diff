@@ -1,5 +1,26 @@
 # PROGRESS.md — Project Living Log
 
+### 2026-11-27 — External `$EDITOR` opener (`o`), `Current (HEAD)` fallback setting, in-panel search (`/`, `n`/`N`), and shortcut cheatsheet (`H`/`F1`)
+
+**Changed**
+- `src/ui/editor-opener.ts` (new), `src/ui/diff-panel.ts`, `src/ui/diff-settings.ts`, `src/ui/dock-width-store.ts`, `src/index.ts`: added `o` hotkey to open the file under cursor at the exact 1-based line in `$VISUAL`/`$EDITOR` (strict workspace containment, missing-file rejection, detached launch for GUI editors like VS Code/Cursor/Zed/JetBrains, clean `tui.stop()`/`tui.start()` suspend-resume for terminal editors like Neovim/Vim/Helix/Nano); updated the empty-capture notice to hint pressing `s` for `Current (HEAD)`; added `Fallback to Current (Git)` (`fallbackToCurrent`, default Off, persisted in `iteration-diff.json`). Committed in `781acf7`.
+- `src/ui/diff-panel.ts`: added live in-panel search (`/` typing in footer, `Enter` confirm, `n`/`N` wrapped navigation across file headers/hunks/code rows, `Esc` cancel/clear) and column-safe scrollable shortcut cheatsheet (`H` / `F1`, dismissed via `H`/`F1`/`Esc`/`q` without closing the dock). Committed in `a8acdd5`.
+- Tests added: `tests/editor-opener.test.ts`, `tests/diff-search-help.test.ts`.
+- `README.md`: documented `o`, `/`, `n`/`N`, `H`/`F1`, and `Fallback to Current (Git)` (preserving the pre-existing uncommitted line-1 edit).
+
+**Executed Tests**
+| Command / case | Environment | Result | Evidence |
+|---|---|---|---|
+| `npm run check` | Arch Linux, Node v26.13.1 | PASS | `tsc --noEmit` clean; 228 tests passed, 0 failed (10.23s) |
+| Native macOS / Windows CI & interactive Pi/Herdr manual validation | Local Linux host | NOT RUN | Automated Linux suite only; cross-platform CI and live Pi/Herdr verification pending |
+
+**Failures / limits / decisions**
+- Search matches currently scan visible entries in the panel (file headers + expanded hunks/rows); collapsed files match by path/previousPath until expanded.
+- Terminal editor suspension uses Pi's public `tui.stop()` / `tui.start()` / `tui.requestRender(true)` contract; live terminal editor handoff inside Herdr/Pi remains to be validated interactively.
+
+**Next Step**
+- Optional push to trigger `.github/workflows/portability.yml` across Linux/macOS/Windows and interactive Pi/Herdr validation.
+
 ### 2026-11-27 — Sources, non-Git workspaces, image/template verification, Git status (`g`), FIX/DISCUSS staging, side-by-side (`v`), foldable hunks (`z`/`Z`), and modal fallback
 
 **Changed**

@@ -39,6 +39,9 @@ For project-local installation, add `-l`.
 | Toggle side-by-side / unified view | `v` |
 | Toggle Git status badges per file | `g` |
 | Cycle diff source (`Last` / `Current` / `History`) | `s` |
+| Search files & diff lines / next & previous match | `/` · `n` / `N` |
+| Open file at exact line in `$VISUAL` / `$EDITOR` | `o` |
+| Toggle shortcuts cheatsheet | `H` or `F1` |
 | Stage selection as `FIX` / `DISCUSS` | `f` / `?` |
 | Attach comment to staged item / clear staged | `m` / `X` |
 | Append staged items (or selection) to prompt | `a` |
@@ -63,6 +66,7 @@ Configure the dock using `/diff-settings`.
 | Wrap long lines | Off | On / Off |
 | Side-by-side view | Off | On / Off |
 | Collapse hunks by default | Off | On / Off |
+| Fallback to Current (Git) | Off | On / Off |
 | Dock width | 45% | 30–60% |
 | Remember dock width | On | On / Off |
 
