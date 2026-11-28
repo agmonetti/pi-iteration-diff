@@ -14,6 +14,36 @@ const MAX_TEXT_LENGTH = 16_384;
 /** Bound for whole-diff clipboard export; real iterations cap well below this. */
 const MAX_COPY_ROWS = 100_000;
 
+const HELP_LINES: readonly string[] = [
+  "DIFF SHORTCUTS  (H / F1 / Esc to close)",
+  "",
+  "Navigation",
+  "  ↑/↓  PgUp/PgDn  Home/End   Move cursor & scroll",
+  "  [/]  {/}                   Next/prev file · hunk",
+  "  Enter / Click              Expand file · select hunk",
+  "  ←/→  h/l  0                Horizontal pan · reset",
+  "  /  n/N  Esc                Search · next/prev · clear",
+  "",
+  "Views & Tools",
+  "  v                          Side-by-side / unified",
+  "  z / Z                      Fold hunk / all hunks",
+  "  g                          Toggle Git status badges",
+  "  s                          Cycle source (Last/HEAD/History)",
+  "  o                          Open file:line in $EDITOR",
+  "  d / i                      Toggle details / inspect line",
+  "",
+  "Review & Export",
+  "  Shift+↑/↓ / Drag           Select line range",
+  "  f / ? / m / X              Stage FIX · DISCUSS · note · clear",
+  "  a                          Append staged/selection to prompt",
+  "  c / C                      Copy selection / whole diff",
+  "",
+  "Window",
+  "  Ctrl+←/→  < / >            Resize dock",
+  "  Esc / Tab / q              Editor / close dock",
+  "  H / F1                     Toggle this shortcuts help",
+];
+
 /** Column range of one wrapped segment within a row's original text. */
 interface WrapSegment {
   start: number;
@@ -328,6 +358,11 @@ export class DiffPanel extends VStack implements Component, Focusable {
   private wrappedSegments = new Map<string, WrapSegment[]>();
   private inspecting = false;
   private showDetails = false;
+  private showHelp = false;
+  private searchMode = false;
+  private searchQuery = "";
+  private searchMatches: number[] = [];
+  private searchMatchIndex = -1;
   private showGitStatus = false;
   private gitStatuses: ReadonlyMap<string, GitFileStatus> = new Map();
   private gitStatusGeneration = 0;
@@ -411,6 +446,11 @@ export class DiffPanel extends VStack implements Component, Focusable {
       this.offsets.clear();
       this.inspecting = false;
       this.showDetails = false;
+      this.showHelp = false;
+      this.searchMode = false;
+      this.searchQuery = "";
+      this.searchMatches = [];
+      this.searchMatchIndex = -1;
       this.clearSelection();
       this.body.scrollToStart();
       this.pressed = false;
@@ -688,8 +728,113 @@ export class DiffPanel extends VStack implements Component, Focusable {
       if (this.selectionAnchor < 0 || this.selectionFocus < 0) this.clearSelection();
     }
     this.normalizeCursor();
+    this.recomputeSearchMatches(false);
     this.relayout();
-    this.body.updateLayout(this.displayTotal, this.body.viewportHeight, () => this.actions.render());
+    this.body.updateLayout(this.rowTotal(), this.body.viewportHeight, () => this.actions.render());
+  }
+
+  get isHelpShown(): boolean { return this.showHelp; }
+  get activeSearchQuery(): string { return this.searchQuery; }
+  get searchMatchCount(): number { return this.searchMatches.length; }
+
+  private toggleHelp(): void {
+    this.showHelp = !this.showHelp;
+    this.searchMode = false;
+    this.body.scrollToStart();
+    this.body.updateLayout(this.rowTotal(), this.body.viewportHeight, () => this.actions.render());
+    this.invalidate();
+    this.actions.render();
+  }
+
+  private entrySearchText(entry: Entry): string {
+    if (entry.kind === "file_header") return `${entry.file.path} ${entry.file.previousPath ?? ""}`;
+    if (entry.kind === "file_path") return "";
+    if (entry.kind === "hunk" || entry.kind === "row") return entry.row.text;
+    if (entry.kind === "sbs_row") return `${entry.left?.text ?? ""} ${entry.right?.text ?? ""}`;
+    return entry.text;
+  }
+
+  private recomputeSearchMatches(jumpToNearest: boolean): void {
+    const query = this.searchQuery.trim().toLowerCase();
+    if (!query) {
+      this.searchMatches = [];
+      this.searchMatchIndex = -1;
+      return;
+    }
+    const matches: number[] = [];
+    for (let i = 0; i < this.diffEntries.length; i++) {
+      const entry = this.diffEntries[i];
+      if (!entry) continue;
+      if (this.entrySearchText(entry).toLowerCase().includes(query)) matches.push(i);
+    }
+    this.searchMatches = matches;
+    if (matches.length === 0) {
+      this.searchMatchIndex = -1;
+      return;
+    }
+    const existing = matches.indexOf(this.cursor);
+    if (existing >= 0 && !jumpToNearest) {
+      this.searchMatchIndex = existing;
+      return;
+    }
+    if (jumpToNearest) {
+      const nextIdx = matches.findIndex(idx => idx >= this.cursor);
+      this.searchMatchIndex = nextIdx >= 0 ? nextIdx : 0;
+      this.cursor = matches[this.searchMatchIndex]!;
+      this.reveal();
+    } else {
+      this.searchMatchIndex = 0;
+    }
+  }
+
+  private jumpSearchMatch(direction: 1 | -1): void {
+    if (!this.searchQuery.trim()) return;
+    if (this.searchMatches.length === 0) {
+      this.actions.notify?.(`No matches for /${this.searchQuery}`, "warning");
+      return;
+    }
+    const len = this.searchMatches.length;
+    if (this.searchMatchIndex < 0) {
+      this.searchMatchIndex = direction > 0 ? 0 : len - 1;
+    } else {
+      this.searchMatchIndex = (this.searchMatchIndex + direction + len) % len;
+    }
+    this.cursor = this.searchMatches[this.searchMatchIndex]!;
+    this.clearSelection();
+    this.reveal();
+    this.actions.render();
+  }
+
+  private handleSearchInput(data: string): void {
+    if (matchesKey(data, "escape")) {
+      this.searchMode = false;
+      this.searchQuery = "";
+      this.searchMatches = [];
+      this.searchMatchIndex = -1;
+      this.actions.render();
+      return;
+    }
+    if (matchesKey(data, "enter")) {
+      this.searchMode = false;
+      if (this.searchMatches.length === 0 && this.searchQuery.trim()) {
+        this.actions.notify?.(`No matches for /${this.searchQuery}`, "warning");
+      }
+      this.actions.render();
+      return;
+    }
+    if (matchesKey(data, "backspace") || data === "\x7f" || data === "\b") {
+      const chars = [...this.searchQuery];
+      chars.pop();
+      this.searchQuery = chars.join("");
+      this.recomputeSearchMatches(true);
+      this.actions.render();
+      return;
+    }
+    if (!data.startsWith("\x1b") && data.length > 0 && (data.codePointAt(0) ?? 0) >= 0x20) {
+      this.searchQuery += data;
+      this.recomputeSearchMatches(true);
+      this.actions.render();
+    }
   }
 
   /**
@@ -731,8 +876,9 @@ export class DiffPanel extends VStack implements Component, Focusable {
       ?? wrapByColumns(safeText(entry.row.text), available);
   }
 
-  /** Display rows the body should present (logical entries expanded by wrapping). */
+  /** Display rows the body should present (help lines when help is active, else wrapped logical entries). */
   private rowTotal(): number {
+    if (this.showHelp) return HELP_LINES.length;
     return this.displayRows.length === this.diffEntries.length ? this.displayTotal : this.diffEntries.length;
   }
 
@@ -1214,6 +1360,16 @@ export class DiffPanel extends VStack implements Component, Focusable {
   }
 
   private footer(width: number): string {
+    if (this.showHelp) {
+      return this.actions.style("accent", truncateToWidth("▏ Help · ↑↓: scroll · H/F1/Esc: back to diff", width, "…"));
+    }
+    if (this.searchMode) {
+      const matchInfo = this.searchMatches.length > 0
+        ? `${this.searchMatchIndex + 1}/${this.searchMatches.length}`
+        : (this.searchQuery ? "0 matches" : "type to search");
+      const text = `▏ /${safeText(this.searchQuery)}█ (${matchInfo}) · Enter: jump · Esc: cancel`;
+      return this.actions.style("accent", truncateToWidth(text, width, "…"));
+    }
     const active = this.diffEntries[this.cursor];
     if (this.inspecting && active) {
       let detail: string;
@@ -1246,6 +1402,14 @@ export class DiffPanel extends VStack implements Component, Focusable {
       return this.actions.style("accent", truncateToWidth(stagedWithComment, width, "…"));
     }
 
+    if (this.searchQuery) {
+      const matchInfo = this.searchMatches.length > 0
+        ? `${this.searchMatchIndex + 1}/${this.searchMatches.length}`
+        : "0 matches";
+      const text = `▏ /${safeText(this.searchQuery)} (${matchInfo}) · n/N: next/prev · Esc: clear`;
+      return this.actions.style("accent", truncateToWidth(text, width, "…"));
+    }
+
     const path = active && "file" in active ? active.file?.path : undefined;
     const panX = path && !this.preferences.wrapLines ? this.fileOffset(path, width) : 0;
     const panStr = panX > 0 ? ` [pan +${panX}]` : "";
@@ -1263,6 +1427,7 @@ export class DiffPanel extends VStack implements Component, Focusable {
     text = this.appendFooterHint(this.appendFooterHint(text, " · c: copy", width), " · C: copy diff", width);
     if (this.actions.loadGitStatus) text = this.appendFooterHint(text, " · g: git", width);
     if (this.actions.cycleSource) text = this.appendFooterHint(text, " · s: source", width);
+    text = this.appendFooterHint(text, " · H: help", width);
     return this.actions.style("muted", truncateToWidth(text, width, "…"));
   }
 
@@ -1272,6 +1437,13 @@ export class DiffPanel extends VStack implements Component, Focusable {
 
   /** Map a display row to its logical entry and render the right segment. */
   private displayLine(row: number, width: number): string {
+    if (this.showHelp) {
+      const raw = HELP_LINES[row] ?? "";
+      const border = this.actions.style("border", "▏");
+      const isSection = raw.length > 0 && !raw.startsWith(" ");
+      const styled = isSection ? this.actions.style("accent", this.actions.style("bold", raw)) : this.actions.style("text", raw);
+      return truncateToWidth(`${border} ${styled}`, Math.max(0, width), "…");
+    }
     const entryIndex = this.entryAtRow(row);
     if (entryIndex < 0) return "";
     const segment = row - (this.rowStart[entryIndex] ?? row);
@@ -1667,7 +1839,51 @@ export class DiffPanel extends VStack implements Component, Focusable {
   }
 
   handleInput(data: string): void {
+    const isHelpKey = data === "H" || matchesKey(data, "f1") || data === "\x1bOP" || data === "\x1b[11~";
+    if (this.showHelp) {
+      if (isHelpKey || matchesKey(data, "escape") || data === "q") {
+        this.toggleHelp();
+      } else if (matchesKey(data, "down")) {
+        this.body.scrollBy(1);
+        this.actions.render();
+      } else if (matchesKey(data, "up")) {
+        this.body.scrollBy(-1);
+        this.actions.render();
+      } else if (matchesKey(data, "pageDown")) {
+        this.body.scrollBy(Math.max(1, this.body.viewportHeight - 1));
+        this.actions.render();
+      } else if (matchesKey(data, "pageUp")) {
+        this.body.scrollBy(-Math.max(1, this.body.viewportHeight - 1));
+        this.actions.render();
+      }
+      return;
+    }
+
+    if (this.searchMode) {
+      this.handleSearchInput(data);
+      return;
+    }
+
+    if (isHelpKey) { this.toggleHelp(); return; }
+    if (data === "/") {
+      this.searchMode = true;
+      this.searchQuery = "";
+      this.searchMatches = [];
+      this.searchMatchIndex = -1;
+      this.actions.render();
+      return;
+    }
+    if (data === "n" && this.searchQuery) { this.jumpSearchMatch(1); return; }
+    if (data === "N" && this.searchQuery) { this.jumpSearchMatch(-1); return; }
+
     if (matchesKey(data, "escape")) {
+      if (this.searchQuery) {
+        this.searchQuery = "";
+        this.searchMatches = [];
+        this.searchMatchIndex = -1;
+        this.actions.render();
+        return;
+      }
       // Maximized is a fullscreen mode: Esc dismisses the dock entirely, so the
       // editor is never left focused behind a hidden or narrowed panel.
       if (this.preferences.maximized) { this.actions.close(); return; }
