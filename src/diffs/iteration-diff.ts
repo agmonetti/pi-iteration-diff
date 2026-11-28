@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { TextDecoder } from "node:util";
 import type { CaptureState, CapturedWindow } from "../lifecycle/iteration-capture.js";
+import type { CurrentGitDiffResult } from "../snapshots/git-ops.js";
 import { detectBinaryFormat, type BinaryEntry, type FileDelta } from "../snapshots/model.js";
 
 export interface IterationView {
@@ -760,4 +761,62 @@ export function createIterationView(state: CaptureState, customLimits?: Partial<
     window.attribution === "unverified" ? "Ventana sin atribución individual verificada" :
     window.status === "complete" ? "Última iteración" : "Iteración · resultado no completo";
   return { key: JSON.stringify([state.state, window.id.sessionId, window.id.root, window.id.runtimeEpoch, window.id.sequence, window.attribution, window.status]), title, notices, files };
+}
+
+/** Build an IterationView from a read-only Current (working tree vs HEAD) Git diff. */
+export function createCurrentGitView(
+  root: string,
+  result: CurrentGitDiffResult | undefined,
+  customLimits?: Partial<IterationDiffLimits>,
+): IterationView {
+  const limits: IterationDiffLimits = customLimits ? { ...iterationDiffLimits, ...customLimits } : iterationDiffLimits;
+  if (!result) {
+    return {
+      key: JSON.stringify(["current-git", root, "not-git"]),
+      title: "DIFF · Current (Not Git)",
+      notices: ["Current Git diff requires a Git repository."],
+      files: [],
+    };
+  }
+  const notices: string[] = [
+    result.hasHead
+      ? "Net diff between HEAD and working tree (read-only); includes staged, unstaged, and untracked files."
+      : "Net diff against unborn HEAD (no commits yet); includes all tracked and untracked files.",
+  ];
+  if (result.delta.status === "partial" || !result.before.enumerationComplete || !result.after.enumerationComplete) {
+    notices.push("Captura incompleta: pueden faltar archivos o cambios; la ausencia de cambios no demuestra un resultado vacío.");
+  }
+  const budget: Budget = { bytes: limits.bytes, lines: limits.lines, work: limits.work };
+  const files = result.delta.changes.slice(0, limits.files).map(file => createFile(file, budget, limits));
+  if (result.delta.changes.length > files.length) {
+    notices.push(`Límite de archivos: se muestran ${files.length} de ${result.delta.changes.length} cambios; el resto no se construye.`);
+  }
+  if (!files.length) notices.push("No uncommitted changes against HEAD.");
+  notices.push(formatLimitsNotice(limits));
+  return {
+    key: JSON.stringify(["current-git", root, result.after.finishedAt, result.delta.changes.length]),
+    title: result.hasHead ? "DIFF · Current (HEAD)" : "DIFF · Current (No commits)",
+    notices,
+    files,
+  };
+}
+
+/** Build an IterationView for a specific window from in-memory iteration history. */
+export function createHistoryWindowView(
+  window: CapturedWindow,
+  index: number,
+  total: number,
+  customLimits?: Partial<IterationDiffLimits>,
+): IterationView {
+  const base = createIterationView(
+    window.attribution === "individual" && window.status === "complete"
+      ? { state: "individual", window }
+      : { state: "unavailable", reason: window.attribution === "grouped" ? "grouped-window" : window.status, window },
+    customLimits,
+  );
+  return {
+    ...base,
+    key: JSON.stringify(["history", base.key, index, total]),
+    title: `DIFF · History #${window.id.sequence} (${index + 1}/${total})`,
+  };
 }

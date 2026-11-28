@@ -3,9 +3,10 @@ import { truncateToWidth } from "@earendil-works/pi-tui";
 import { mountDock, type DockHandle } from "./ui/layout-adapter.js";
 import { DiffPanel } from "./ui/diff-panel.js";
 import { createClipboardWriter } from "./ui/clipboard.js";
-import { createIterationView } from "./diffs/iteration-diff.js";
+import { createCurrentGitView, createHistoryWindowView, createIterationView } from "./diffs/iteration-diff.js";
 import { registerCaptureLifecycle } from "./lifecycle/pi-lifecycle.js";
-import { workspaceRoot } from "./snapshots/capture.js";
+import { captureWorkspacePaths, workspaceRoot } from "./snapshots/capture.js";
+import { captureCurrentGitDiff, getGitFileStatuses } from "./snapshots/git-ops.js";
 import { DEFAULT_SETTINGS, SETTINGS_ENTRY, restoreSettings, showDiffSettings } from "./ui/diff-settings.js";
 import { loadDockWidth, saveDockWidth, type SavedDockWidth } from "./ui/dock-width-store.js";
 
@@ -48,10 +49,15 @@ export default function iterationDiff(pi: ExtensionAPI): void {
     persist();
     saveWidth();
   };
+  type DiffSource = { kind: "last" } | { kind: "current" } | { kind: "history"; index: number };
   let shownState: typeof capture.state | undefined;
+  let source: DiffSource = { kind: "last" };
+  let sourceGeneration = 0;
   let generation = 0;
   const close = (): void => {
     generation++;
+    sourceGeneration++;
+    source = { kind: "last" };
     dock?.close(); dock = undefined;
     panel = undefined;
     shownState = undefined;
@@ -70,7 +76,49 @@ export default function iterationDiff(pi: ExtensionAPI): void {
   const refresh = (): void => {
     if (!panel || shownState === capture.state) return;
     shownState = capture.state;
+    source = { kind: "last" };
+    sourceGeneration++;
     panel.setView(createIterationView(shownState));
+  };
+  const applySource = (ctx: ExtensionContext, next: DiffSource): void => {
+    if (!panel) return;
+    const targetPanel = panel;
+    source = next;
+    const req = ++sourceGeneration;
+    if (next.kind === "last") {
+      shownState = capture.state;
+      targetPanel.setView(createIterationView(shownState));
+      return;
+    }
+    if (next.kind === "history") {
+      const history = capture.history;
+      const win = history[next.index];
+      if (!win) { applySource(ctx, { kind: "last" }); return; }
+      targetPanel.setView(createHistoryWindowView(win, next.index, history.length));
+      return;
+    }
+    void (async () => {
+      try {
+        const root = capture.scope?.root ?? await workspaceRoot(ctx.cwd);
+        const result = await captureCurrentGitDiff(root, (r, paths, sig) => captureWorkspacePaths(r, paths, {}, sig));
+        if (req !== sourceGeneration || panel !== targetPanel) return;
+        targetPanel.setView(createCurrentGitView(root, result));
+      } catch {
+        if (req !== sourceGeneration || panel !== targetPanel) return;
+        ctx.ui.notify("Could not load Current Git diff", "warning");
+        applySource(ctx, { kind: "last" });
+      }
+    })();
+  };
+  const cycleSource = (ctx: ExtensionContext): void => {
+    const history = capture.history;
+    if (source.kind === "last") {
+      applySource(ctx, { kind: "current" });
+    } else if (source.kind === "current") {
+      applySource(ctx, history.length > 1 ? { kind: "history", index: 1 } : { kind: "last" });
+    } else {
+      applySource(ctx, source.index + 1 < history.length ? { kind: "history", index: source.index + 1 } : { kind: "last" });
+    }
   };
   // Registered after the capture handlers: asynchronous capture finishes first.
   pi.on("input", () => {
@@ -142,6 +190,15 @@ export default function iterationDiff(pi: ExtensionAPI): void {
             // Capture this dock's context: an async copy must still report its
             // result if the dock is dismissed before the clipboard resolves.
             notify: (message, type) => ctx.ui.notify(message, type),
+            cycleSource: () => cycleSource(ctx),
+            loadGitStatus: async (paths) => {
+              const root = capture.scope?.root ?? await workspaceRoot(ctx.cwd);
+              return getGitFileStatuses(root, paths);
+            },
+            promptComment: async (intent) => {
+              if (typeof ctx.ui.input !== "function") return undefined;
+              return ctx.ui.input(`${intent.toUpperCase()} comment`, "Optional note for Pi...");
+            },
             style: (role, text) => {
               if (role === "bold") return ctx.ui.theme.bold(text);
               if (role === "dim") return ctx.ui.theme.fg("dim", text);

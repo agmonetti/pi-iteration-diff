@@ -3,6 +3,8 @@ import {
   type Component, type Focusable, type TuiMouseEvent, type TuiMouseEventResult,
 } from "@earendil-works/pi-tui";
 import type { DiffFile, DiffRow, IterationView } from "../diffs/iteration-diff.js";
+import { ReviewQueue, type FeedbackIntent } from "../review/feedback.js";
+import type { GitFileStatus } from "../snapshots/git-ops.js";
 
 const MAX_FILES = 2_000;
 const MAX_FILE_ROWS = 25_000;
@@ -105,6 +107,12 @@ export type Actions = {
   /** Copy plain text to the system clipboard; true means delivery was verified. */
   copyText?(text: string): boolean | string | void | Promise<boolean | string | void>;
   notify?(message: string, type: "info" | "warning"): void;
+  /** Cycle diff source (Last iteration -> Current Git -> History). */
+  cycleSource?(): void;
+  /** Inspect read-only Git status for the files in the active view. */
+  loadGitStatus?(paths: readonly string[]): ReadonlyMap<string, GitFileStatus> | Promise<ReadonlyMap<string, GitFileStatus>>;
+  /** Optional comment input for staged FIX / DISCUSS feedback. */
+  promptComment?(intent: FeedbackIntent): Promise<string | undefined>;
 };
 
 export type Entry =
@@ -304,6 +312,10 @@ export class DiffPanel extends VStack implements Component, Focusable {
   private wrappedSegments = new Map<string, WrapSegment[]>();
   private inspecting = false;
   private showDetails = false;
+  private showGitStatus = false;
+  private gitStatuses: ReadonlyMap<string, GitFileStatus> = new Map();
+  private gitStatusGeneration = 0;
+  private readonly reviewQueue = new ReviewQueue();
   private preferences: DiffPanelPreferences;
 
   // Selection state
@@ -384,7 +396,92 @@ export class DiffPanel extends VStack implements Component, Focusable {
     this.rebuild();
     if (reset && view.files.length) this.cursor = this.fileHeaderIndex(0);
     this.normalizeCursor();
+    if (this.showGitStatus) this.refreshGitStatus();
     this.actions.render();
+  }
+
+  get stagedCount(): number { return this.reviewQueue.count; }
+  get isGitStatusShown(): boolean { return this.showGitStatus; }
+
+  private toggleGitStatus(): void {
+    if (!this.actions.loadGitStatus) {
+      this.actions.notify?.("Git status is unavailable in this view", "warning");
+      return;
+    }
+    this.showGitStatus = !this.showGitStatus;
+    if (!this.showGitStatus) {
+      this.gitStatusGeneration++;
+      this.gitStatuses = new Map();
+      this.invalidate();
+      this.actions.render();
+      return;
+    }
+    this.refreshGitStatus();
+  }
+
+  private refreshGitStatus(): void {
+    const loader = this.actions.loadGitStatus;
+    if (!loader) return;
+    const paths = this.view.files.map(file => file.path);
+    const generation = ++this.gitStatusGeneration;
+    const key = this.view.key;
+    const apply = (map: ReadonlyMap<string, GitFileStatus>): void => {
+      if (generation !== this.gitStatusGeneration || this.view.key !== key || !this.showGitStatus) return;
+      this.gitStatuses = map;
+      this.invalidate();
+      this.actions.render();
+    };
+    try {
+      const result = loader(paths);
+      if (result && typeof (result as Promise<unknown>).then === "function") {
+        void (result as Promise<ReadonlyMap<string, GitFileStatus>>).then(
+          apply,
+          () => this.actions.notify?.("Could not read Git status", "warning"),
+        );
+      } else {
+        apply(result as ReadonlyMap<string, GitFileStatus>);
+      }
+    } catch {
+      this.actions.notify?.("Could not read Git status", "warning");
+    }
+  }
+
+  private formatGitStatusTag(status: GitFileStatus): { plain: string; styled: string } {
+    const labels: Readonly<Record<GitFileStatus, { text: string; role: Role }>> = {
+      committed: { text: "[committed]", role: "added" },
+      staged: { text: "[staged]", role: "accent" },
+      unstaged: { text: "[uncommitted]", role: "warning" },
+      "staged+unstaged": { text: "[staged+uncommitted]", role: "warning" },
+      untracked: { text: "[untracked]", role: "removed" },
+      ignored: { text: "[ignored]", role: "dim" },
+      "not-git": { text: "[not git]", role: "dim" },
+    };
+    const spec = labels[status];
+    return { plain: spec.text, styled: this.actions.style(spec.role, spec.text) };
+  }
+
+  private gitStatusSummary(): string | undefined {
+    if (!this.showGitStatus || this.gitStatuses.size === 0) return undefined;
+    let committed = 0;
+    let staged = 0;
+    let uncommitted = 0;
+    let untracked = 0;
+    let notGit = 0;
+    for (const file of this.view.files) {
+      const st = this.gitStatuses.get(file.path);
+      if (st === "committed") committed++;
+      else if (st === "staged") staged++;
+      else if (st === "unstaged" || st === "staged+unstaged") uncommitted++;
+      else if (st === "untracked") untracked++;
+      else if (st === "not-git") notGit++;
+    }
+    if (notGit > 0 && committed === 0 && staged === 0 && uncommitted === 0 && untracked === 0) return "not git";
+    const parts: string[] = [];
+    if (committed > 0) parts.push(`${committed} committed`);
+    if (staged > 0) parts.push(`${staged} staged`);
+    if (uncommitted > 0) parts.push(`${uncommitted} uncommitted`);
+    if (untracked > 0) parts.push(`${untracked} untracked`);
+    return parts.length > 0 ? `git: ${parts.join(", ")}` : undefined;
   }
 
   private rebuild(): void {
@@ -405,6 +502,7 @@ export class DiffPanel extends VStack implements Component, Focusable {
       if (!this.showDetails) {
         if (text.startsWith("Diff neto entre snapshots") ||
             text.startsWith("Net diff between") ||
+            text.startsWith("Net diff against unborn") ||
             text.startsWith("Límites del visor") ||
             text.startsWith("Viewer limits") ||
             text.startsWith("Rutas omitidas en los snapshots") ||
@@ -697,7 +795,70 @@ export class DiffPanel extends VStack implements Component, Focusable {
     return blocks.length > 0 ? blocks.join("\n\n") : undefined;
   }
 
+  private stageSelection(intent: FeedbackIntent, comment?: string): void {
+    const entries = this.getSelectedEntries();
+    const formatted = this.formatEntries(entries);
+    if (!formatted) {
+      this.actions.notify?.("Select a diff line or range first", "warning");
+      return;
+    }
+    const firstFile = entries.find((e): e is Entry & { file: DiffFile } => "file" in e && e.file !== undefined)?.file;
+    this.reviewQueue.add({
+      viewKey: this.view.key,
+      intent,
+      filePath: firstFile?.path ?? "",
+      ...(firstFile?.previousPath ? { previousPath: firstFile.previousPath } : {}),
+      snippet: formatted,
+      ...(comment ? { comment } : {}),
+    });
+    this.clearSelection();
+    this.actions.notify?.(`Staged ${intent.toUpperCase()} (${this.reviewQueue.summary()})`, "info");
+    this.actions.render();
+  }
+
+  private commentFeedback(): void {
+    const prompt = this.actions.promptComment;
+    if (!prompt) {
+      this.actions.notify?.("Comment input is unavailable", "warning");
+      return;
+    }
+    const last = this.reviewQueue.items.at(-1);
+    const hasPendingSelection = this.formatEntries(this.getSelectedEntries()) !== undefined;
+    if (!last && !hasPendingSelection) {
+      this.actions.notify?.("Select a diff line or stage feedback first", "warning");
+      return;
+    }
+    const intent: FeedbackIntent = last ? last.intent : "fix";
+    void prompt(intent).then(comment => {
+      const trimmed = comment?.trim();
+      if (!trimmed) return;
+      if (last && !this.hasSelection()) {
+        this.reviewQueue.setLastComment(trimmed);
+        this.actions.notify?.("Comment attached to last staged item", "info");
+        this.actions.render();
+      } else {
+        this.stageSelection(intent, trimmed);
+      }
+    }, () => this.actions.notify?.("Could not read comment", "warning"));
+  }
+
+  private clearStaged(): void {
+    if (this.reviewQueue.count === 0) return;
+    this.reviewQueue.clear();
+    this.actions.notify?.("Cleared staged feedback", "info");
+    this.actions.render();
+  }
+
   private transferContext(): void {
+    if (this.reviewQueue.count > 0) {
+      const formatted = this.reviewQueue.formatForEditor(this.view.key);
+      if (!formatted) return;
+      this.actions.appendContext?.(formatted);
+      this.reviewQueue.clear();
+      this.actions.render();
+      this.actions.editor();
+      return;
+    }
     const formatted = this.formatSelectedContext();
     if (!formatted) return;
     this.actions.appendContext?.(formatted);
@@ -793,7 +954,9 @@ export class DiffPanel extends VStack implements Component, Focusable {
   private heading(width: number): string[] {
     if (width <= 0) return [];
     const rawTitle = safeText(this.view.title);
-    const scope = rawTitle.toUpperCase().startsWith("DIFF:") ? rawTitle : this.getScope();
+    const scope = rawTitle.toUpperCase().startsWith("DIFF:") || rawTitle.toUpperCase().startsWith("DIFF ·")
+      ? rawTitle
+      : this.getScope();
     const leftText = scope.startsWith("DIFF") ? scope : `DIFF · ${scope}`;
     const leftPrefix = `▏ ${leftText}`;
     const fileCount = this.view.files.length;
@@ -837,6 +1000,8 @@ export class DiffPanel extends VStack implements Component, Focusable {
         const binSuffix = binaryCount > 0 ? this.actions.style("dim", ` · ${binaryCount} binary`) : "";
         line2Content = `${addStr}${sepStr}${delStr}${binSuffix}`;
       }
+      const gitSum = this.gitStatusSummary();
+      if (gitSum) line2Content = `${line2Content}${this.actions.style("dim", ` · ${gitSum}`)}`;
     }
     const line2 = truncateToWidth(`${border} ${line2Content}`, width, "…");
     const focused = this.focused;
@@ -908,9 +1073,15 @@ export class DiffPanel extends VStack implements Component, Focusable {
       const base = short
         ? `▏ ${count} ${lineWord} selected · a: append`
         : `▏ Sel: ${summary} · a: append to editor`;
-      const withCopy = this.appendFooterHint(this.appendFooterHint(base, " · c: copy", width),
-        " · C: copy diff", width);
-      return this.actions.style("accent", truncateToWidth(withCopy, width, "…"));
+      let hints = this.appendFooterHint(this.appendFooterHint(base, " · c: copy", width), " · C: copy diff", width);
+      hints = this.appendFooterHint(this.appendFooterHint(hints, " · f: FIX", width), " · ?: DISCUSS", width);
+      return this.actions.style("accent", truncateToWidth(hints, width, "…"));
+    }
+
+    if (this.reviewQueue.count > 0) {
+      const stagedBase = `▏ ${this.reviewQueue.summary()} · a: append · X: clear`;
+      const stagedWithComment = this.appendFooterHint(stagedBase, " · m: comment", width);
+      return this.actions.style("accent", truncateToWidth(stagedWithComment, width, "…"));
     }
 
     const path = active && "file" in active ? active.file?.path : undefined;
@@ -925,9 +1096,11 @@ export class DiffPanel extends VStack implements Component, Focusable {
     } else {
       text = `▏ Enter: expand${panStr} · a: append · ↑↓: navigate · ${escHint} · d: details`;
     }
-    // Copy hints are appended only when they fit, so an existing hint is never
-    // lengthened into truncation on a narrow dock. Both keys still work there.
+    // Optional hints are appended only when they fit, so an existing hint is never
+    // lengthened into truncation on a narrow dock. All keys still work there.
     text = this.appendFooterHint(this.appendFooterHint(text, " · c: copy", width), " · C: copy diff", width);
+    if (this.actions.loadGitStatus) text = this.appendFooterHint(text, " · g: git", width);
+    if (this.actions.cycleSource) text = this.appendFooterHint(text, " · s: source", width);
     return this.actions.style("muted", truncateToWidth(text, width, "…"));
   }
 
@@ -997,16 +1170,21 @@ export class DiffPanel extends VStack implements Component, Focusable {
       const parts = file.path.split("/");
       const basename = parts[parts.length - 1] || file.path;
 
+      const gitStatus = this.showGitStatus ? this.gitStatuses.get(file.path) : undefined;
+      const gitTag = gitStatus ? this.formatGitStatusTag(gitStatus) : undefined;
+      const gitPlain = gitTag ? ` ${gitTag.plain}` : "";
+      const gitStyled = gitTag ? ` ${gitTag.styled}` : "";
+
       let content: string;
       if (file.isBinary && file.binarySummary) {
         const kindStyled = this.actions.style(kindRole, kind);
         const markerPlain = `▏${active ? ">" : " "} `;
         const badgeText = `[${file.binarySummary}]`;
-        const suffixPlain = ` ${kind} ${badgeText}`;
+        const suffixPlain = ` ${kind} ${badgeText}${gitPlain}`;
         const avail = Math.max(4, width - visibleWidth(markerPlain) - visibleWidth(chevron) - 2 - visibleWidth(suffixPlain));
         const displayName = truncatePath(safeText(basename), avail);
         const name = this.actions.style("bold", displayName);
-        content = `${chevron} ${kindStyled} ${name} ${this.actions.style("dim", badgeText)}`;
+        content = `${chevron} ${kindStyled} ${name} ${this.actions.style("dim", badgeText)}${gitStyled}`;
       } else if (file.added !== undefined && file.removed !== undefined) {
         const kindBadge = kind;
         const kindStyled = this.actions.style(kindRole, kindBadge);
@@ -1015,18 +1193,18 @@ export class DiffPanel extends VStack implements Component, Focusable {
         const delStr = this.actions.style("removed", `-${file.removed}`);
 
         const markerPlain = `▏${active ? ">" : " "} `;
-        const suffixPlain = ` ${kindBadge} +${file.added} / -${file.removed}`;
+        const suffixPlain = ` ${kindBadge} +${file.added} / -${file.removed}${gitPlain}`;
         const avail = Math.max(4, width - visibleWidth(markerPlain) - visibleWidth(chevron) - 2 - visibleWidth(suffixPlain));
         const displayName = truncatePath(safeText(basename), avail);
         const name = this.actions.style("bold", displayName);
 
-        content = `${chevron} ${kindStyled} ${name} ${addStr}${sepStr}${delStr}`;
+        content = `${chevron} ${kindStyled} ${name} ${addStr}${sepStr}${delStr}${gitStyled}`;
       } else {
         const statMsg = "[stats unavailable]";
         const kindBadge = kind;
         const kindStyled = this.actions.style(kindRole, kindBadge);
         const name = this.actions.style("bold", safeText(basename));
-        content = `${chevron} ${kindStyled} ${name} ${this.actions.style("dim", statMsg)}${file.notice ? ` · ${this.actions.style("warning", safeText(localizeNotice(file.notice)))}` : ""}`;
+        content = `${chevron} ${kindStyled} ${name} ${this.actions.style("dim", statMsg)}${gitStyled}${file.notice ? ` · ${this.actions.style("warning", safeText(localizeNotice(file.notice)))}` : ""}`;
       }
       if (active) {
         const lineContent = `${cursor} ${content}`;
@@ -1245,6 +1423,12 @@ export class DiffPanel extends VStack implements Component, Focusable {
     if (data === "d") { this.showDetails = !this.showDetails; this.rebuild(); this.actions.render(); return; }
     if (data === "i") { this.inspecting = !this.inspecting; this.actions.render(); return; }
     if (data === "a") { this.transferContext(); return; }
+    if (data === "f") { this.stageSelection("fix"); return; }
+    if (data === "?") { this.stageSelection("discuss"); return; }
+    if (data === "m") { this.commentFeedback(); return; }
+    if (data === "X") { this.clearStaged(); return; }
+    if (data === "g") { this.toggleGitStatus(); return; }
+    if (data === "s") { this.actions.cycleSource?.(); return; }
     if (data === "c") { this.copySelection(); return; }
     if (data === "C") { this.copyWholeDiff(); return; }
 
