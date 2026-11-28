@@ -1,7 +1,7 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth } from "@earendil-works/pi-tui";
 import { mountDock, type DockHandle } from "./ui/layout-adapter.js";
-import { DiffPanel } from "./ui/diff-panel.js";
+import { DiffPanel, type Actions, type Role } from "./ui/diff-panel.js";
 import { createClipboardWriter } from "./ui/clipboard.js";
 import { createCurrentGitView, createHistoryWindowView, createIterationView } from "./diffs/iteration-diff.js";
 import { registerCaptureLifecycle } from "./lifecycle/pi-lifecycle.js";
@@ -15,6 +15,7 @@ export default function iterationDiff(pi: ExtensionAPI): void {
   const capture = registerCaptureLifecycle(pi);
   let dock: DockHandle | undefined;
   let panel: DiffPanel | undefined;
+  let modalOpen = false;
   let settings = { ...DEFAULT_SETTINGS };
   let savedWidth: SavedDockWidth | undefined;
   let owner: ExtensionContext | undefined;
@@ -152,10 +153,95 @@ export default function iterationDiff(pi: ExtensionAPI): void {
   });
   pi.on("session_shutdown", () => { settingsGeneration++; dismiss(); });
 
+  const styleFor = (ctx: ExtensionContext) => (role: Role, text: string): string => {
+    if (role === "bold") return ctx.ui.theme.bold(text);
+    if (role === "dim") return ctx.ui.theme.fg("dim", text);
+    if (role === "border") return ctx.ui.theme.fg("border", text);
+    if (role === "accent") return ctx.ui.theme.fg("accent", text);
+    if (role === "muted") return ctx.ui.theme.fg("muted", text);
+    if (role === "warning") return ctx.ui.theme.fg("warning", text);
+    if (role === "text") return ctx.ui.theme.fg("text", text);
+    if (role === "added") return ctx.ui.theme.fg("toolDiffAdded", text);
+    if (role === "removed") return ctx.ui.theme.fg("toolDiffRemoved", text);
+    if (role === "selectedBg") {
+      try {
+        const styled = ctx.ui.theme.bg("selectedBg", text);
+        if (styled && styled !== text) return styled;
+      } catch { /* Unsupported theme token: use reverse video below. */ }
+      return `\x1b[7m${text}\x1b[27m`;
+    }
+    if (role === "selected") return `\x1b[7m${text}\x1b[27m`;
+    return text;
+  };
+
+  const sharedActions = (
+    ctx: ExtensionContext,
+    tui: Parameters<typeof createClipboardWriter>[0],
+    hooks: Pick<Actions, "render" | "editor" | "close" | "resize" | "setDockWidth" | "resizeEnd">,
+  ): Actions => ({
+    ...hooks,
+    appendContext: (snippet) => {
+      const target = owner ?? ctx;
+      const prev = target.ui.getEditorText();
+      const next = prev ? `${prev}\n\n${snippet}` : snippet;
+      target.ui.setEditorText(next);
+    },
+    copyText: createClipboardWriter(tui),
+    // Capture this context: an async copy must still report its result if dismissed first.
+    notify: (message, type) => ctx.ui.notify(message, type),
+    cycleSource: () => cycleSource(ctx),
+    loadGitStatus: async (paths) => {
+      const root = capture.scope?.root ?? await workspaceRoot(ctx.cwd);
+      return getGitFileStatuses(root, paths);
+    },
+    promptComment: async (intent) => {
+      if (typeof ctx.ui.input !== "function") return undefined;
+      return ctx.ui.input(`${intent.toUpperCase()} comment`, "Optional note for Pi...");
+    },
+    style: styleFor(ctx),
+  });
+
+  const openModalFallback = async (ctx: ExtensionContext, reason: string): Promise<void> => {
+    if (modalOpen || typeof ctx.ui.custom !== "function") {
+      ctx.ui.notify(reason, "warning");
+      return;
+    }
+    modalOpen = true;
+    owner = ctx;
+    ctx.ui.notify(`${reason}; opened modal diff view (Esc/q closes)`, "info");
+    let modalPanel: DiffPanel | undefined;
+    try {
+      await ctx.ui.custom<void>((tui, _theme, _keys, done) => {
+        const finish = (): void => { done(); };
+        modalPanel = new DiffPanel(
+          sharedActions(ctx, tui, {
+            render: () => tui.requestRender(),
+            editor: finish,
+            close: finish,
+          }),
+          { ...settings, maximized: true },
+        );
+        panel = modalPanel;
+        modalPanel.focused = true;
+        shownState = undefined;
+        refresh();
+        return modalPanel;
+      });
+    } finally {
+      modalOpen = false;
+      if (panel === modalPanel) {
+        panel = undefined;
+        shownState = undefined;
+      }
+      if (!dock && owner === ctx) owner = undefined;
+    }
+  };
+
   const open = async (ctx: ExtensionContext, automatic = false): Promise<DockHandle | undefined> => {
       if (dock) return dock;
+      if (modalOpen) return;
       if (ctx.mode !== "tui") {
-        ctx.ui.notify("Diff requires Pi TUI fullscreen", "warning"); return;
+        ctx.ui.notify("Diff requires Pi TUI", "warning"); return;
       }
       const version = ++generation;
       const preferencesVersion = settingsGeneration;
@@ -182,67 +268,42 @@ export default function iterationDiff(pi: ExtensionAPI): void {
         }
       }
       owner = ctx;
+      let fallbackReason: string | undefined;
       try {
         ctx.ui.setWidget("iteration-diff", (tui) => {
-          panel = new DiffPanel({
+          if (!automatic && tui.terminal.columns < 90) {
+            fallbackReason = "Terminal narrower than 90 columns";
+            return { dispose() {}, invalidate() {}, render: () => [] };
+          }
+          panel = new DiffPanel(sharedActions(ctx, tui, {
             render: () => tui.requestRender(),
             editor: () => dock?.focusEditor(),
             close: manualDismiss,
             resize: (delta) => { dock?.resizeBy(delta); rememberWidth(); },
             setDockWidth: (cols) => dock?.setDockWidth(cols),
             resizeEnd: rememberWidth,
-            appendContext: (snippet) => {
-              if (!owner) return;
-              const prev = owner.ui.getEditorText();
-              const next = prev ? `${prev}\n\n${snippet}` : snippet;
-              owner.ui.setEditorText(next);
-            },
-            copyText: createClipboardWriter(tui),
-            // Capture this dock's context: an async copy must still report its
-            // result if the dock is dismissed before the clipboard resolves.
-            notify: (message, type) => ctx.ui.notify(message, type),
-            cycleSource: () => cycleSource(ctx),
-            loadGitStatus: async (paths) => {
-              const root = capture.scope?.root ?? await workspaceRoot(ctx.cwd);
-              return getGitFileStatuses(root, paths);
-            },
-            promptComment: async (intent) => {
-              if (typeof ctx.ui.input !== "function") return undefined;
-              return ctx.ui.input(`${intent.toUpperCase()} comment`, "Optional note for Pi...");
-            },
-            style: (role, text) => {
-              if (role === "bold") return ctx.ui.theme.bold(text);
-              if (role === "dim") return ctx.ui.theme.fg("dim", text);
-              if (role === "border") return ctx.ui.theme.fg("border", text);
-              if (role === "accent") return ctx.ui.theme.fg("accent", text);
-              if (role === "muted") return ctx.ui.theme.fg("muted", text);
-              if (role === "warning") return ctx.ui.theme.fg("warning", text);
-              if (role === "text") return ctx.ui.theme.fg("text", text);
-              if (role === "added") return ctx.ui.theme.fg("toolDiffAdded", text);
-              if (role === "removed") return ctx.ui.theme.fg("toolDiffRemoved", text);
-              if (role === "selectedBg") {
-                try {
-                  const styled = ctx.ui.theme.bg("selectedBg", text);
-                  if (styled && styled !== text) return styled;
-                } catch { /* Unsupported theme token: use reverse video below. */ }
-                return `\x1b[7m${text}\x1b[27m`;
-              }
-              if (role === "selected") return `\x1b[7m${text}\x1b[27m`;
-              return text;
-            },
-          }, settings);
+          }), settings);
           refresh();
           dock = mountDock(tui, panel, settings.dockWidth / 100, settings.maximized);
           return { dispose: close, invalidate() {}, render(width) {
             // Polling by identity also covers state changes while a prior render was queued.
             refresh();
             return tui.terminal.columns < 90
-              ? [truncateToWidth("Diff hidden: expand to 90 columns; /diff closes", width)] : [];
+              ? [truncateToWidth("Diff hidden: expand to 90 columns; /diff opens modal", width)] : [];
           } };
         });
       } catch (error) {
+        const message = error instanceof Error ? error.message : "Failed to open diff";
         dismiss();
-        ctx.ui.notify(error instanceof Error ? error.message : "Failed to open diff", "warning");
+        if (!automatic) {
+          fallbackReason = message;
+        } else {
+          ctx.ui.notify(message, "warning");
+        }
+      }
+      if (fallbackReason && !automatic) {
+        dismiss();
+        await openModalFallback(ctx, fallbackReason);
       }
       return dock;
   };
