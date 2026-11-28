@@ -30,14 +30,25 @@ export default function iterationDiff(pi: ExtensionAPI): void {
     try { pi.appendEntry(SETTINGS_ENTRY, { version: 1, ...settings }); }
     catch { ctx?.ui.notify("Diff settings could not be saved; changes apply only in memory", "warning"); }
   };
-  const saveWidth = (ctx = owner, autoOpen = savedWidth?.autoOpen, maximized = savedWidth?.maximized, wrapLines = savedWidth?.wrapLines): void => {
+  const saveWidth = (
+    ctx = owner,
+    autoOpen = savedWidth?.autoOpen,
+    maximized = savedWidth?.maximized,
+    wrapLines = savedWidth?.wrapLines,
+    sideBySide = savedWidth?.sideBySide,
+    collapseHunks = savedWidth?.collapseHunks,
+  ): void => {
     const value = { dockWidth: settings.rememberWidth ? settings.dockWidth : (savedWidth?.dockWidth ?? settings.dockWidth),
-      rememberWidth: settings.rememberWidth, ...(autoOpen !== undefined ? { autoOpen } : {}),
+      rememberWidth: settings.rememberWidth,
+      ...(autoOpen !== undefined ? { autoOpen } : {}),
       ...(maximized !== undefined ? { maximized } : {}),
-      ...(wrapLines !== undefined ? { wrapLines } : {}) };
+      ...(wrapLines !== undefined ? { wrapLines } : {}),
+      ...(sideBySide !== undefined ? { sideBySide } : {}),
+      ...(collapseHunks !== undefined ? { collapseHunks } : {}) };
     if (savedWidth?.dockWidth === value.dockWidth && savedWidth.rememberWidth === value.rememberWidth &&
         savedWidth.autoOpen === value.autoOpen && savedWidth.maximized === value.maximized &&
-        savedWidth.wrapLines === value.wrapLines) return;
+        savedWidth.wrapLines === value.wrapLines && savedWidth.sideBySide === value.sideBySide &&
+        savedWidth.collapseHunks === value.collapseHunks) return;
     try { saveDockWidth(value); savedWidth = value; }
     catch { ctx?.ui.notify("Local diff preferences could not be saved; changes apply only in memory", "warning"); }
   };
@@ -252,7 +263,8 @@ export default function iterationDiff(pi: ExtensionAPI): void {
     handler: async (_args: string, ctx: ExtensionContext): Promise<void> => {
       const version = settingsGeneration;
       const previous = { dockWidth: settings.dockWidth, rememberWidth: settings.rememberWidth,
-        autoOpen: settings.autoOpen, maximized: settings.maximized, wrapLines: settings.wrapLines };
+        autoOpen: settings.autoOpen, maximized: settings.maximized, wrapLines: settings.wrapLines,
+        sideBySide: settings.sideBySide, collapseHunks: settings.collapseHunks };
       await showDiffSettings(ctx, settings, next => {
         if (version !== settingsGeneration) return;
         if (!previous.rememberWidth && next.rememberWidth &&
@@ -264,8 +276,10 @@ export default function iterationDiff(pi: ExtensionAPI): void {
         dock?.setDockRatio(settings.dockWidth / 100);
         dock?.setMaximized(settings.maximized);
         persist(ctx);
-        if (next.autoOpen !== previous.autoOpen || next.maximized !== previous.maximized || next.wrapLines !== previous.wrapLines) {
-          saveWidth(ctx, next.autoOpen, next.maximized, next.wrapLines);
+        if (next.autoOpen !== previous.autoOpen || next.maximized !== previous.maximized ||
+            next.wrapLines !== previous.wrapLines || next.sideBySide !== previous.sideBySide ||
+            next.collapseHunks !== previous.collapseHunks) {
+          saveWidth(ctx, next.autoOpen, next.maximized, next.wrapLines, next.sideBySide, next.collapseHunks);
         }
       });
       if (version === settingsGeneration) {
@@ -280,8 +294,10 @@ export default function iterationDiff(pi: ExtensionAPI): void {
             settings.autoOpen !== previous.autoOpen ||
             settings.maximized !== previous.maximized ||
             settings.wrapLines !== previous.wrapLines ||
+            settings.sideBySide !== previous.sideBySide ||
+            settings.collapseHunks !== previous.collapseHunks ||
             (settings.autoOpen && savedWidth?.autoOpen === undefined)) {
-          saveWidth(ctx, settings.autoOpen, settings.maximized, settings.wrapLines);
+          saveWidth(ctx, settings.autoOpen, settings.maximized, settings.wrapLines, settings.sideBySide, settings.collapseHunks);
         }
         if (!settings.rememberWidth && !dock) settings = { ...settings, dockWidth: DEFAULT_SETTINGS.dockWidth };
       }
@@ -298,6 +314,8 @@ export default function iterationDiff(pi: ExtensionAPI): void {
         autoOpen: loaded.value.autoOpen ?? settings.autoOpen,
         maximized: loaded.value.maximized ?? settings.maximized,
         wrapLines: loaded.value.wrapLines ?? settings.wrapLines,
+        sideBySide: loaded.value.sideBySide ?? settings.sideBySide,
+        collapseHunks: loaded.value.collapseHunks ?? settings.collapseHunks,
         dockWidth: loaded.value.rememberWidth ? loaded.value.dockWidth : DEFAULT_SETTINGS.dockWidth };
     } else {
       savedWidth = undefined;

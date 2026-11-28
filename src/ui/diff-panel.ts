@@ -85,6 +85,8 @@ export interface DiffPanelPreferences {
   collapseFiles: boolean;
   maximized: boolean;
   wrapLines: boolean;
+  sideBySide: boolean;
+  collapseHunks: boolean;
 }
 
 export const DEFAULT_DIFF_PREFERENCES: Readonly<DiffPanelPreferences> = {
@@ -93,6 +95,8 @@ export const DEFAULT_DIFF_PREFERENCES: Readonly<DiffPanelPreferences> = {
   collapseFiles: true,
   maximized: false,
   wrapLines: false,
+  sideBySide: false,
+  collapseHunks: false,
 };
 
 export type Actions = {
@@ -120,6 +124,7 @@ export type Entry =
   | { kind: "file_path"; file: DiffFile }
   | { kind: "hunk"; file: DiffFile; row: DiffRow; hunkIndex: number }
   | { kind: "row"; file: DiffFile; row: DiffRow; hunkIndex: number; rowIndex: number }
+  | { kind: "sbs_row"; file: DiffFile; left?: DiffRow; right?: DiffRow; hunkIndex: number; rowIndex: number }
   | { kind: "notice"; text: string; file?: DiffFile };
 
 // Pi exposes this shape through VStack, not through the package entry exports.
@@ -217,8 +222,15 @@ export function localizeNotice(text: string): string {
 /** All workspace strings are untrusted terminal data, never ANSI markup. */
 function safeText(text: string): string {
   const bounded = text.length > MAX_TEXT_LENGTH ? `${text.slice(0, MAX_TEXT_LENGTH)}… [text truncated]` : text;
-  return stripTerminalSequences(bounded).replaceAll("\t", "    ")
-    .replace(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, "");
+  const cleaned = stripTerminalSequences(bounded).replaceAll("\t", "    ");
+  let out = "";
+  for (const ch of cleaned) {
+    const cp = ch.codePointAt(0) ?? 0;
+    const isUnsafe = cp <= 0x1f || (cp >= 0x7f && cp <= 0x9f) ||
+      (cp >= 0x202a && cp <= 0x202e) || (cp >= 0x2066 && cp <= 0x2069);
+    if (!isUnsafe) out += ch;
+  }
+  return out;
 }
 
 /** Smart middle truncation for file paths preserving filename and extension, respecting visible columns. */
@@ -292,6 +304,8 @@ class VirtualDiffScroll extends ScrollView {
 export class DiffPanel extends VStack implements Component, Focusable {
   private view: IterationView = { key: "", title: "DIFF", notices: [], files: [] };
   private readonly expanded = new Set<string>();
+  private readonly toggledHunks = new Set<string>();
+  private readonly hunkRowCounts = new Map<string, number>();
   private diffEntries: Entry[] = [];
   private cursor = 0;
   private hasFocus = false;
@@ -332,6 +346,8 @@ export class DiffPanel extends VStack implements Component, Focusable {
       collapseFiles: preferences?.collapseFiles ?? DEFAULT_DIFF_PREFERENCES.collapseFiles,
       maximized: preferences?.maximized ?? DEFAULT_DIFF_PREFERENCES.maximized,
       wrapLines: preferences?.wrapLines ?? DEFAULT_DIFF_PREFERENCES.wrapLines,
+      sideBySide: preferences?.sideBySide ?? DEFAULT_DIFF_PREFERENCES.sideBySide,
+      collapseHunks: preferences?.collapseHunks ?? DEFAULT_DIFF_PREFERENCES.collapseHunks,
     };
     this.body = new VirtualDiffScroll(() => this.rowTotal(), (row, width) => this.displayLine(row, width),
       width => { this.onViewportWidth(width); });
@@ -347,15 +363,19 @@ export class DiffPanel extends VStack implements Component, Focusable {
 
   setPreferences(preferences: Partial<DiffPanelPreferences>): void {
     const wrapChanged = preferences.wrapLines !== undefined && preferences.wrapLines !== this.preferences.wrapLines;
+    const collapseHunksChanged = preferences.collapseHunks !== undefined && preferences.collapseHunks !== this.preferences.collapseHunks;
     this.preferences = {
       lineNumbers: preferences.lineNumbers ?? this.preferences.lineNumbers,
       filePaths: preferences.filePaths ?? this.preferences.filePaths,
       collapseFiles: preferences.collapseFiles ?? this.preferences.collapseFiles,
       maximized: preferences.maximized ?? this.preferences.maximized,
       wrapLines: preferences.wrapLines ?? this.preferences.wrapLines,
+      sideBySide: preferences.sideBySide ?? this.preferences.sideBySide,
+      collapseHunks: preferences.collapseHunks ?? this.preferences.collapseHunks,
     };
     // Horizontal pan state is meaningless while long rows wrap instead of scrolling.
     if (wrapChanged) this.offsets.clear();
+    if (collapseHunksChanged) this.toggledHunks.clear();
     this.rebuild();
     this.invalidate();
     this.actions.render();
@@ -379,6 +399,7 @@ export class DiffPanel extends VStack implements Component, Focusable {
     this.view = view;
     if (reset) {
       this.expanded.clear();
+      this.toggledHunks.clear();
       if (!this.preferences.collapseFiles) {
         for (const file of view.files) {
           this.expanded.add(file.path);
@@ -484,10 +505,64 @@ export class DiffPanel extends VStack implements Component, Focusable {
     return parts.length > 0 ? `git: ${parts.join(", ")}` : undefined;
   }
 
+  private isHunkCollapsed(path: string, hunkIndex: number): boolean {
+    if (hunkIndex <= 0) return false;
+    const key = `${path}\0${hunkIndex}`;
+    return this.preferences.collapseHunks ? !this.toggledHunks.has(key) : this.toggledHunks.has(key);
+  }
+
+  private toggleHunkCollapse(): void {
+    const entry = this.diffEntries[this.cursor];
+    if (!entry || (entry.kind !== "hunk" && entry.kind !== "row" && entry.kind !== "sbs_row") || entry.hunkIndex <= 0) return;
+    const key = `${entry.file.path}\0${entry.hunkIndex}`;
+    if (this.toggledHunks.has(key)) this.toggledHunks.delete(key);
+    else this.toggledHunks.add(key);
+    const targetPath = entry.file.path;
+    const targetHunk = entry.hunkIndex;
+    this.clearSelection();
+    this.rebuild();
+    const hunkIdx = this.diffEntries.findIndex(e => e.kind === "hunk" && e.file.path === targetPath && e.hunkIndex === targetHunk);
+    if (hunkIdx >= 0) this.cursor = hunkIdx;
+    this.normalizeCursor();
+    this.reveal();
+    this.actions.render();
+  }
+
+  private toggleAllHunksInFile(): void {
+    const entry = this.diffEntries[this.cursor];
+    const path = entry && "file" in entry ? entry.file?.path : undefined;
+    if (!path || !this.expanded.has(path)) return;
+    const hunkIndices: number[] = [];
+    for (const e of this.diffEntries) {
+      if (e.kind === "hunk" && e.file.path === path) hunkIndices.push(e.hunkIndex);
+    }
+    if (hunkIndices.length === 0) return;
+    const anyExpanded = hunkIndices.some(h => !this.isHunkCollapsed(path, h));
+    for (const h of hunkIndices) {
+      const key = `${path}\0${h}`;
+      const wantCollapsed = anyExpanded;
+      if (this.preferences.collapseHunks) {
+        if (wantCollapsed) this.toggledHunks.delete(key);
+        else this.toggledHunks.add(key);
+      } else {
+        if (wantCollapsed) this.toggledHunks.add(key);
+        else this.toggledHunks.delete(key);
+      }
+    }
+    this.clearSelection();
+    this.rebuild();
+    const header = this.fileHeaderIndex(this.view.files.findIndex(f => f.path === path));
+    if (header >= 0) this.cursor = header;
+    this.normalizeCursor();
+    this.reveal();
+    this.actions.render();
+  }
+
   private rebuild(): void {
     const identity = (entry: Entry | undefined): string | undefined => {
       if (!entry) return undefined;
       if (entry.kind === "row") return `${entry.file.path}\0row\0${entry.rowIndex}`;
+      if (entry.kind === "sbs_row") return `${entry.file.path}\0sbs\0${entry.rowIndex}`;
       if (entry.kind === "hunk") return `${entry.file.path}\0hunk\0${entry.hunkIndex}`;
       if (entry.kind === "file_header" || entry.kind === "file_path") return `${entry.file.path}\0${entry.kind}`;
       return undefined;
@@ -497,6 +572,7 @@ export class DiffPanel extends VStack implements Component, Focusable {
     const entries: Entry[] = [];
     this.codeWidths.clear();
     this.numberWidths.clear();
+    this.hunkRowCounts.clear();
 
     for (const text of this.view.notices.slice(0, MAX_NOTICES)) {
       if (!this.showDetails) {
@@ -531,18 +607,67 @@ export class DiffPanel extends VStack implements Component, Focusable {
       const count = Math.min(rows.length, MAX_FILE_ROWS, remaining);
       let currentHunk = 0;
 
+      const emitUnifiedOrSbs = (hunkRows: { row: DiffRow; index: number }[], hunkIdx: number): void => {
+        if (!this.preferences.sideBySide) {
+          for (const { row, index } of hunkRows) {
+            const number = row.kind === "removed" ? row.oldLine : row.newLine;
+            this.numberWidths.set(file.path, Math.max(this.numberWidths.get(file.path) ?? 4, String(number ?? "").length));
+            entries.push({ kind: "row", file, row, hunkIndex: hunkIdx, rowIndex: index });
+          }
+          return;
+        }
+        let i = 0;
+        while (i < hunkRows.length) {
+          const item = hunkRows[i]!;
+          if (item.row.kind === "context") {
+            const maxNum = Math.max(String(item.row.oldLine ?? "").length, String(item.row.newLine ?? "").length);
+            this.numberWidths.set(file.path, Math.max(this.numberWidths.get(file.path) ?? 4, maxNum));
+            entries.push({ kind: "sbs_row", file, left: item.row, right: item.row, hunkIndex: hunkIdx, rowIndex: item.index });
+            i++;
+          } else if (item.row.kind === "removed" || item.row.kind === "added") {
+            const removedBlock: { row: DiffRow; index: number }[] = [];
+            while (i < hunkRows.length && hunkRows[i]!.row.kind === "removed") removedBlock.push(hunkRows[i++]!);
+            const addedBlock: { row: DiffRow; index: number }[] = [];
+            while (i < hunkRows.length && hunkRows[i]!.row.kind === "added") addedBlock.push(hunkRows[i++]!);
+            const pairs = Math.max(removedBlock.length, addedBlock.length);
+            for (let p = 0; p < pairs; p++) {
+              const left = removedBlock[p]?.row;
+              const right = addedBlock[p]?.row;
+              const rowIndex = removedBlock[p]?.index ?? addedBlock[p]!.index;
+              const maxNum = Math.max(String(left?.oldLine ?? "").length, String(right?.newLine ?? "").length);
+              this.numberWidths.set(file.path, Math.max(this.numberWidths.get(file.path) ?? 4, maxNum));
+              entries.push({ kind: "sbs_row", file, left, right, hunkIndex: hunkIdx, rowIndex });
+            }
+          } else {
+            entries.push({ kind: "row", file, row: item.row, hunkIndex: hunkIdx, rowIndex: item.index });
+            i++;
+          }
+        }
+      };
+
+      let pendingHunkRows: { row: DiffRow; index: number }[] = [];
+      const flushHunk = (): void => {
+        if (pendingHunkRows.length === 0) return;
+        const key = `${file.path}\0${currentHunk}`;
+        this.hunkRowCounts.set(key, pendingHunkRows.length);
+        if (!this.isHunkCollapsed(file.path, currentHunk)) {
+          emitUnifiedOrSbs(pendingHunkRows, currentHunk);
+        }
+        pendingHunkRows = [];
+      };
+
       for (let index = 0; index < count; index++) {
         const row = rows[index];
         if (!row) continue;
         if (row.kind === "hunk") {
+          flushHunk();
           currentHunk++;
           entries.push({ kind: "hunk", file, row, hunkIndex: currentHunk });
         } else {
-          const number = row.kind === "removed" ? row.oldLine : row.newLine;
-          this.numberWidths.set(file.path, Math.max(this.numberWidths.get(file.path) ?? 4, String(number ?? "").length));
-          entries.push({ kind: "row", file, row, hunkIndex: currentHunk, rowIndex: index });
+          pendingHunkRows.push({ row, index });
         }
       }
+      flushHunk();
       remaining -= count;
       if (count < rows.length) {
         entries.push({ kind: "notice", text: `Diff truncated: ${count}/${rows.length} rows (maximum ${MAX_FILE_ROWS}/file and ${MAX_CONTENT_ROWS} total).` });
@@ -667,14 +792,14 @@ export class DiffPanel extends VStack implements Component, Focusable {
 
   private selectHunkAt(index: number): void {
     const entry = this.diffEntries[index];
-    if (!entry || (entry.kind !== "hunk" && entry.kind !== "row")) return;
+    if (!entry || (entry.kind !== "hunk" && entry.kind !== "row" && entry.kind !== "sbs_row")) return;
     const targetHunk = entry.hunkIndex;
     const targetFile = entry.file.path;
     let first = -1;
     let last = -1;
     for (let i = 0; i < this.diffEntries.length; i++) {
       const e = this.diffEntries[i]!;
-      if ((e.kind === "hunk" || e.kind === "row") && e.file.path === targetFile && e.hunkIndex === targetHunk) {
+      if ((e.kind === "hunk" || e.kind === "row" || e.kind === "sbs_row") && e.file.path === targetFile && e.hunkIndex === targetHunk) {
         if (first === -1) first = i;
         last = i;
       }
@@ -690,10 +815,20 @@ export class DiffPanel extends VStack implements Component, Focusable {
 
   private getSelectionSummary(): string {
     const entries = this.getSelectedEntries();
-    const rows = entries.filter((e): e is Entry & { kind: "row" } => e.kind === "row");
-    if (!rows.length) return `${entries.length} ${entries.length === 1 ? "line" : "lines"}`;
-    const oldNums = rows.map(r => r.row.oldLine).filter((n): n is number => n !== undefined);
-    const newNums = rows.map(r => r.row.newLine).filter((n): n is number => n !== undefined);
+    const diffRows: DiffRow[] = [];
+    for (const e of entries) {
+      if (e.kind === "row") diffRows.push(e.row);
+      else if (e.kind === "sbs_row") {
+        if (e.left && e.right && e.left === e.right) diffRows.push(e.left);
+        else {
+          if (e.left) diffRows.push(e.left);
+          if (e.right) diffRows.push(e.right);
+        }
+      }
+    }
+    if (!diffRows.length) return `${entries.length} ${entries.length === 1 ? "line" : "lines"}`;
+    const oldNums = diffRows.map(r => r.oldLine).filter((n): n is number => n !== undefined);
+    const newNums = diffRows.map(r => r.newLine).filter((n): n is number => n !== undefined);
     const parts: string[] = [];
     if (oldNums.length > 0) {
       const min = Math.min(...oldNums);
@@ -706,7 +841,7 @@ export class DiffPanel extends VStack implements Component, Focusable {
       parts.push(min === max ? `new:${min}` : `new:${min}-${max}`);
     }
     const range = parts.join(", ");
-    return `${range} (${rows.length} ${rows.length === 1 ? "line" : "lines"})`;
+    return `${range} (${diffRows.length} ${diffRows.length === 1 ? "line" : "lines"})`;
   }
 
   /** Format the selected context according to approved plain text diff format. */
@@ -757,7 +892,7 @@ export class DiffPanel extends VStack implements Component, Focusable {
     interface Group { file: DiffFile; lines: string[]; rows: DiffRow[] }
     const groups = new Map<string, Group>();
     for (const entry of entries) {
-      if (entry.kind !== "hunk" && entry.kind !== "row") continue;
+      if (entry.kind !== "hunk" && entry.kind !== "row" && entry.kind !== "sbs_row") continue;
       let group = groups.get(entry.file.path);
       if (!group) {
         group = { file: entry.file, lines: [], rows: [] };
@@ -765,10 +900,22 @@ export class DiffPanel extends VStack implements Component, Focusable {
       }
       if (entry.kind === "hunk") {
         group.lines.push(entry.row.text);
-      } else {
+      } else if (entry.kind === "row") {
         group.rows.push(entry.row);
         const prefix = entry.row.kind === "added" ? "+" : entry.row.kind === "removed" ? "-" : " ";
         group.lines.push(`${prefix}${entry.row.text}`);
+      } else if (entry.left && entry.right && entry.left === entry.right) {
+        group.rows.push(entry.left);
+        group.lines.push(` ${entry.left.text}`);
+      } else {
+        if (entry.left) {
+          group.rows.push(entry.left);
+          group.lines.push(`-${entry.left.text}`);
+        }
+        if (entry.right) {
+          group.rows.push(entry.right);
+          group.lines.push(`+${entry.right.text}`);
+        }
       }
     }
 
@@ -881,14 +1028,23 @@ export class DiffPanel extends VStack implements Component, Focusable {
   private copyEntries(entries: readonly Entry[], whole: boolean): void {
     const text = this.formatEntries(entries);
     if (!text) {
-      const message = whole ? "No diff content to copy"
-        : this.hasSelection() ? "Selection has no diff lines to copy" : "Select a diff line or range first";
+      let message = "Select a diff line or range first";
+      if (whole) message = "No diff content to copy";
+      else if (this.hasSelection()) message = "Selection has no diff lines to copy";
       this.actions.notify?.(message, "warning");
       return;
     }
-    const rows = entries.filter((entry): entry is Entry & { kind: "row" } => entry.kind === "row").length;
-    const paths = new Set(entries.flatMap(entry =>
-      entry.kind === "row" || entry.kind === "hunk" ? [entry.file.path] : []));
+    let rows = 0;
+    const paths = new Set<string>();
+    for (const entry of entries) {
+      if (entry.kind === "row") { rows++; paths.add(entry.file.path); }
+      else if (entry.kind === "sbs_row") {
+        rows += entry.left && entry.right && entry.left !== entry.right ? 2 : 1;
+        paths.add(entry.file.path);
+      } else if (entry.kind === "hunk") {
+        paths.add(entry.file.path);
+      }
+    }
     const where = paths.size === 1 ? ` from ${[...paths][0]}` : ` from ${paths.size} files`;
     const description = rows > 0 ? `${rows} ${rows === 1 ? "line" : "lines"}` : "hunk header";
     this.copyToClipboard(text, `${whole ? "Copied whole diff: " : "Copied "}${description}${where}`);
@@ -1005,7 +1161,9 @@ export class DiffPanel extends VStack implements Component, Focusable {
     }
     const line2 = truncateToWidth(`${border} ${line2Content}`, width, "…");
     const focused = this.focused;
-    const horizontalChar = width > 1 ? `🭽${"▔".repeat(width - 1)}` : (width === 1 ? "🭽" : "");
+    let horizontalChar = "";
+    if (width > 1) horizontalChar = `🭽${"▔".repeat(width - 1)}`;
+    else if (width === 1) horizontalChar = "🭽";
     const horizontal = this.actions.style(focused ? "accent" : "dim", horizontalChar);
     return [horizontal, line1, line2];
   }
@@ -1054,11 +1212,11 @@ export class DiffPanel extends VStack implements Component, Focusable {
   private footer(width: number): string {
     const active = this.diffEntries[this.cursor];
     if (this.inspecting && active) {
-      const detail = active.kind === "file_header" || active.kind === "file_path"
-        ? active.file.path
-        : active.kind === "row" || active.kind === "hunk"
-        ? active.row.text
-        : active.text;
+      let detail: string;
+      if (active.kind === "file_header" || active.kind === "file_path") detail = active.file.path;
+      else if (active.kind === "row" || active.kind === "hunk") detail = active.row.text;
+      else if (active.kind === "sbs_row") detail = `${active.left?.text ?? ""} │ ${active.right?.text ?? ""}`;
+      else detail = active.text;
       const text = truncateToWidth(`▏ i: ${safeText(detail)}`, width, "…");
       return this.actions.style("accent", text);
     }
@@ -1158,7 +1316,8 @@ export class DiffPanel extends VStack implements Component, Focusable {
     const active = index === this.cursor;
     const selected = this.isIndexSelected(index);
     const border = this.actions.style("border", "▏");
-    const cursor = active ? (this.focused ? this.actions.style("accent", ">") : this.actions.style("dim", ">")) : " ";
+    let cursor = " ";
+    if (active) cursor = this.focused ? this.actions.style("accent", ">") : this.actions.style("dim", ">");
     const prefix = `${border}${cursor} `;
 
     // 1. File Header (Line 1 of 2: Name, chevron, status badge, statistics)
@@ -1264,7 +1423,49 @@ export class DiffPanel extends VStack implements Component, Focusable {
 
     // 4. Hunk Header
     if (entry.kind === "hunk") {
-      const content = this.actions.style("muted", safeText(entry.row.text));
+      const collapsed = this.isHunkCollapsed(entry.file.path, entry.hunkIndex);
+      const hunkRows = this.hunkRowCounts.get(`${entry.file.path}\0${entry.hunkIndex}`) ?? 0;
+      const hunkText = collapsed
+        ? `▸ ${safeText(entry.row.text)} [${hunkRows} ${hunkRows === 1 ? "line" : "lines"} collapsed]`
+        : safeText(entry.row.text);
+      const content = this.actions.style("muted", hunkText);
+      if (selected) {
+        const lineContent = `${cursor} ${content}`;
+        const styledContent = this.actions.style("selectedBg", truncateToWidth(lineContent, Math.max(0, width - 1), "…"));
+        return `${border}${styledContent}`;
+      }
+      return truncateToWidth(`${prefix}${content}`, Math.max(0, width), "…");
+    }
+
+    // 4b. Side-by-Side Row
+    if (entry.kind === "sbs_row") {
+      const numWidth = this.preferences.lineNumbers ? (this.numberWidths.get(entry.file.path) ?? 4) : 0;
+      const innerWidth = Math.max(0, width - 3); // "▏> "
+      const divider = " │ ";
+      const half = Math.max(1, Math.floor((innerWidth - 3) / 2));
+      const rightHalf = Math.max(1, innerWidth - 3 - half);
+
+      const renderCell = (cellRow: DiffRow | undefined, cellWidth: number, side: "old" | "new"): string => {
+        if (!cellRow) return " ".repeat(cellWidth);
+        const num = side === "old" ? cellRow.oldLine : cellRow.newLine;
+        const numPart = numWidth > 0 ? `${this.actions.style("dim", String(num ?? "").padStart(numWidth))} ` : "";
+        let mark = " ";
+        let role: Role = "text";
+        if (cellRow.kind === "removed") { mark = "-"; role = "removed"; }
+        else if (cellRow.kind === "added") { mark = "+"; role = "added"; }
+        const markPart = role === "text" ? mark : this.actions.style(role, mark);
+        const gutterW = (numWidth > 0 ? numWidth + 1 : 0) + 2; // number + space + sign + space
+        const codeW = Math.max(0, cellWidth - gutterW);
+        const raw = safeText(cellRow.text);
+        const codeText = codeW > 0 ? truncateToWidth(raw, codeW, "…") : "";
+        const pad = Math.max(0, codeW - visibleWidth(codeText));
+        const styledCode = this.actions.style(role, codeText);
+        return `${numPart}${markPart} ${styledCode}${" ".repeat(pad)}`;
+      };
+
+      const leftCell = renderCell(entry.left, half, "old");
+      const rightCell = renderCell(entry.right, rightHalf, "new");
+      const content = `${leftCell}${this.actions.style("dim", divider)}${rightCell}`;
       if (selected) {
         const lineContent = `${cursor} ${content}`;
         const styledContent = this.actions.style("selectedBg", truncateToWidth(lineContent, Math.max(0, width - 1), "…"));
@@ -1283,9 +1484,10 @@ export class DiffPanel extends VStack implements Component, Focusable {
       numStr = `${this.actions.style("dim", String(lineNumber ?? "").padStart(this.numberWidths.get(entry.file.path) ?? 4))} `;
     }
 
-    const markStr = row.kind === "added" ? this.actions.style("added", mark)
-      : row.kind === "removed" ? this.actions.style("removed", mark)
-      : mark;
+    let rowRole: Role = "text";
+    if (row.kind === "added") rowRole = "added";
+    else if (row.kind === "removed") rowRole = "removed";
+    const markStr = rowRole === "text" ? mark : this.actions.style(rowRole, mark);
 
     const rawCode = safeText(entry.row.text);
     const available = this.codeWidth(entry.file.path, width);
@@ -1302,13 +1504,11 @@ export class DiffPanel extends VStack implements Component, Focusable {
       const textWidth = Math.max(0, available - (overflow ? 1 : 0));
       codePart = sliceByColumn(rawCode, panX, textWidth, true);
       if (overflow && available > 0) {
-        codePart += " ".repeat(Math.max(0, textWidth - visibleWidth(codePart))) + "»";
+        codePart = `${codePart}${" ".repeat(Math.max(0, textWidth - visibleWidth(codePart)))}»`;
       }
       sep = panX > 0 && visibleWidth(rawCode) > 0 ? this.actions.style("dim", "«") : " ";
     }
-    const codeStyled = row.kind === "added" ? this.actions.style("added", codePart)
-      : row.kind === "removed" ? this.actions.style("removed", codePart)
-      : this.actions.style("text", codePart);
+    const codeStyled = this.actions.style(rowRole, codePart);
 
     const content = `${numStr}${markStr}${sep}${codeStyled}`;
     if (selected) {
@@ -1326,12 +1526,20 @@ export class DiffPanel extends VStack implements Component, Focusable {
     this.onViewportWidth(width);
     const lines = [...this.heading(width), ...this.body.visible(width), this.footer(width)];
     const verticalBorder = this.actions.style(this.focused ? "accent" : "dim", "▏");
-    lines.forEach((line, index) => {
-      const prefix = line.match(/^(?:\x1b\[[0-?]*[ -/]*[@-~])*/)?.[0] ?? "";
-      if (line.slice(prefix.length).startsWith("▏") || line.slice(prefix.length).startsWith("│") || line.slice(prefix.length).startsWith("┃")) {
-        lines[index] = `${prefix}${verticalBorder}${line.slice(prefix.length + 1)}`;
+    for (let index = 0; index < lines.length; index++) {
+      const line = lines[index] ?? "";
+      let prefixEnd = 0;
+      while (line.charCodeAt(prefixEnd) === 0x1b && line[prefixEnd + 1] === "[") {
+        let j = prefixEnd + 2;
+        while (j < line.length && line.charCodeAt(j) < 0x40) j++;
+        if (j < line.length) prefixEnd = j + 1;
+        else break;
       }
-    });
+      const rest = line.slice(prefixEnd);
+      if (rest.startsWith("▏") || rest.startsWith("│") || rest.startsWith("┃")) {
+        lines[index] = `${line.slice(0, prefixEnd)}${verticalBorder}${rest.slice(1)}`;
+      }
+    }
 
     return lines;
   }
@@ -1361,7 +1569,7 @@ export class DiffPanel extends VStack implements Component, Focusable {
       this.selectHunkAt(this.cursor);
       return;
     }
-    if (entry.kind === "row") {
+    if (entry.kind === "row" || entry.kind === "sbs_row") {
       if (this.selectionAnchor === this.cursor && this.selectionFocus === this.cursor) {
         this.clearSelection();
       } else {
@@ -1429,6 +1637,15 @@ export class DiffPanel extends VStack implements Component, Focusable {
     if (data === "X") { this.clearStaged(); return; }
     if (data === "g") { this.toggleGitStatus(); return; }
     if (data === "s") { this.actions.cycleSource?.(); return; }
+    if (data === "v") {
+      this.preferences = { ...this.preferences, sideBySide: !this.preferences.sideBySide };
+      this.rebuild();
+      this.invalidate();
+      this.actions.render();
+      return;
+    }
+    if (data === "z") { this.toggleHunkCollapse(); return; }
+    if (data === "Z") { this.toggleAllHunksInFile(); return; }
     if (data === "c") { this.copySelection(); return; }
     if (data === "C") { this.copyWholeDiff(); return; }
 

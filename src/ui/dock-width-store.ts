@@ -3,7 +3,15 @@ import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 
-export interface SavedDockWidth { dockWidth: number; rememberWidth: boolean; autoOpen?: boolean; maximized?: boolean; wrapLines?: boolean }
+export interface SavedDockWidth {
+  dockWidth: number;
+  rememberWidth: boolean;
+  autoOpen?: boolean;
+  maximized?: boolean;
+  wrapLines?: boolean;
+  sideBySide?: boolean;
+  collapseHunks?: boolean;
+}
 export type WidthLoad = { status: "missing" | "invalid" | "error" } | { status: "ok"; value: SavedDockWidth };
 export const DOCK_WIDTH_FILE = "iteration-diff.json";
 
@@ -20,11 +28,15 @@ export function loadDockWidth(): WidthLoad {
         value.dockWidth < 30 || value.dockWidth > 60 || typeof value.rememberWidth !== "boolean" ||
         (value.autoOpen !== undefined && typeof value.autoOpen !== "boolean") ||
         (value.maximized !== undefined && typeof value.maximized !== "boolean") ||
-        (value.wrapLines !== undefined && typeof value.wrapLines !== "boolean")) return { status: "invalid" };
+        (value.wrapLines !== undefined && typeof value.wrapLines !== "boolean") ||
+        (value.sideBySide !== undefined && typeof value.sideBySide !== "boolean") ||
+        (value.collapseHunks !== undefined && typeof value.collapseHunks !== "boolean")) return { status: "invalid" };
     return { status: "ok", value: { dockWidth: value.dockWidth, rememberWidth: value.rememberWidth,
       ...(value.autoOpen !== undefined ? { autoOpen: value.autoOpen } : {}),
       ...(value.maximized !== undefined ? { maximized: value.maximized } : {}),
-      ...(value.wrapLines !== undefined ? { wrapLines: value.wrapLines } : {}) } };
+      ...(value.wrapLines !== undefined ? { wrapLines: value.wrapLines } : {}),
+      ...(value.sideBySide !== undefined ? { sideBySide: value.sideBySide } : {}),
+      ...(value.collapseHunks !== undefined ? { collapseHunks: value.collapseHunks } : {}) } };
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return { status: "missing" };
     if (error instanceof SyntaxError) return { status: "invalid" };

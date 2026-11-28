@@ -18,11 +18,14 @@ export interface DiffSettings {
   autoOpen: boolean;
   maximized: boolean;
   wrapLines: boolean;
+  sideBySide: boolean;
+  collapseHunks: boolean;
 }
 export const SETTINGS_ENTRY = "iteration-diff-settings";
 export const DEFAULT_SETTINGS: Readonly<DiffSettings> = {
   dockWidth: 45, lineNumbers: true, filePaths: "Smart", collapseFiles: true,
   rememberWidth: true, autoOpen: false, maximized: false, wrapLines: false,
+  sideBySide: false, collapseHunks: false,
 };
 
 /** Invalid or future payloads cannot grant automatic-opening consent. */
@@ -35,11 +38,14 @@ export function parseSettings(data: unknown): DiffSettings | undefined {
       typeof d.rememberWidth !== "boolean" || typeof d.autoOpen !== "boolean" ||
       (d.maximized !== undefined && typeof d.maximized !== "boolean") ||
       (d.wrapLines !== undefined && typeof d.wrapLines !== "boolean") ||
+      (d.sideBySide !== undefined && typeof d.sideBySide !== "boolean") ||
+      (d.collapseHunks !== undefined && typeof d.collapseHunks !== "boolean") ||
       typeof d.filePaths !== "string" || !["Smart", "Full", "Filename"].includes(d.filePaths)) return;
   return { dockWidth: d.dockWidth, lineNumbers: d.lineNumbers,
     filePaths: d.filePaths as DiffSettings["filePaths"], collapseFiles: d.collapseFiles,
     rememberWidth: d.rememberWidth, autoOpen: d.autoOpen, maximized: d.maximized ?? false,
-    wrapLines: d.wrapLines ?? false };
+    wrapLines: d.wrapLines ?? false, sideBySide: d.sideBySide ?? false,
+    collapseHunks: d.collapseHunks ?? false };
 }
 
 export function restoreSettings(entries: readonly { type: string; customType?: string; data?: unknown }[]): DiffSettings {
@@ -61,6 +67,8 @@ export const SETTING_ITEMS = [
   { id: "autoOpen", label: "Auto-open after iteration" },
   { id: "maximized", label: "Maximized full view" },
   { id: "wrapLines", label: "Wrap long lines" },
+  { id: "sideBySide", label: "Side-by-side view" },
+  { id: "collapseHunks", label: "Collapse hunks by default" },
 ] as const;
 
 export class DiffSettingsComponent implements Component {
@@ -126,6 +134,12 @@ export class DiffSettingsComponent implements Component {
         valueStr = isSelected ? this.theme.fg("accent", raw) : this.theme.fg("muted", raw);
       } else if (item.id === "wrapLines") {
         const raw = this.settings.wrapLines ? "On" : "Off";
+        valueStr = isSelected ? this.theme.fg("accent", raw) : this.theme.fg("muted", raw);
+      } else if (item.id === "sideBySide") {
+        const raw = this.settings.sideBySide ? "On" : "Off";
+        valueStr = isSelected ? this.theme.fg("accent", raw) : this.theme.fg("muted", raw);
+      } else if (item.id === "collapseHunks") {
+        const raw = this.settings.collapseHunks ? "On" : "Off";
         valueStr = isSelected ? this.theme.fg("accent", raw) : this.theme.fg("muted", raw);
       } else {
         const raw = this.settings.autoOpen ? "On" : "Off";
@@ -253,6 +267,18 @@ export class DiffSettingsComponent implements Component {
         this.tui.requestRender();
         return;
       }
+      if (this.selectedIndex === 8) {
+        this.settings = { ...this.settings, sideBySide: !this.settings.sideBySide };
+        this.onChange(this.settings);
+        this.tui.requestRender();
+        return;
+      }
+      if (this.selectedIndex === 9) {
+        this.settings = { ...this.settings, collapseHunks: !this.settings.collapseHunks };
+        this.onChange(this.settings);
+        this.tui.requestRender();
+        return;
+      }
       return;
     }
 
@@ -300,6 +326,18 @@ export class DiffSettingsComponent implements Component {
       }
       if (this.selectedIndex === 7) {
         this.settings = { ...this.settings, wrapLines: !this.settings.wrapLines };
+        this.onChange(this.settings);
+        this.tui.requestRender();
+        return;
+      }
+      if (this.selectedIndex === 8) {
+        this.settings = { ...this.settings, sideBySide: !this.settings.sideBySide };
+        this.onChange(this.settings);
+        this.tui.requestRender();
+        return;
+      }
+      if (this.selectedIndex === 9) {
+        this.settings = { ...this.settings, collapseHunks: !this.settings.collapseHunks };
         this.onChange(this.settings);
         this.tui.requestRender();
         return;
