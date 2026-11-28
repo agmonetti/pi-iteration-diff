@@ -11,6 +11,7 @@ export interface SavedDockWidth {
   wrapLines?: boolean;
   sideBySide?: boolean;
   collapseHunks?: boolean;
+  fallbackToCurrent?: boolean;
 }
 export type WidthLoad = { status: "missing" | "invalid" | "error" } | { status: "ok"; value: SavedDockWidth };
 export const DOCK_WIDTH_FILE = "iteration-diff.json";
@@ -30,13 +31,15 @@ export function loadDockWidth(): WidthLoad {
         (value.maximized !== undefined && typeof value.maximized !== "boolean") ||
         (value.wrapLines !== undefined && typeof value.wrapLines !== "boolean") ||
         (value.sideBySide !== undefined && typeof value.sideBySide !== "boolean") ||
-        (value.collapseHunks !== undefined && typeof value.collapseHunks !== "boolean")) return { status: "invalid" };
+        (value.collapseHunks !== undefined && typeof value.collapseHunks !== "boolean") ||
+        (value.fallbackToCurrent !== undefined && typeof value.fallbackToCurrent !== "boolean")) return { status: "invalid" };
     return { status: "ok", value: { dockWidth: value.dockWidth, rememberWidth: value.rememberWidth,
       ...(value.autoOpen !== undefined ? { autoOpen: value.autoOpen } : {}),
       ...(value.maximized !== undefined ? { maximized: value.maximized } : {}),
       ...(value.wrapLines !== undefined ? { wrapLines: value.wrapLines } : {}),
       ...(value.sideBySide !== undefined ? { sideBySide: value.sideBySide } : {}),
-      ...(value.collapseHunks !== undefined ? { collapseHunks: value.collapseHunks } : {}) } };
+      ...(value.collapseHunks !== undefined ? { collapseHunks: value.collapseHunks } : {}),
+      ...(value.fallbackToCurrent !== undefined ? { fallbackToCurrent: value.fallbackToCurrent } : {}) } };
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return { status: "missing" };
     if (error instanceof SyntaxError) return { status: "invalid" };

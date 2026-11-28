@@ -20,12 +20,13 @@ export interface DiffSettings {
   wrapLines: boolean;
   sideBySide: boolean;
   collapseHunks: boolean;
+  fallbackToCurrent: boolean;
 }
 export const SETTINGS_ENTRY = "iteration-diff-settings";
 export const DEFAULT_SETTINGS: Readonly<DiffSettings> = {
   dockWidth: 45, lineNumbers: true, filePaths: "Smart", collapseFiles: true,
   rememberWidth: true, autoOpen: false, maximized: false, wrapLines: false,
-  sideBySide: false, collapseHunks: false,
+  sideBySide: false, collapseHunks: false, fallbackToCurrent: false,
 };
 
 /** Invalid or future payloads cannot grant automatic-opening consent. */
@@ -40,12 +41,13 @@ export function parseSettings(data: unknown): DiffSettings | undefined {
       (d.wrapLines !== undefined && typeof d.wrapLines !== "boolean") ||
       (d.sideBySide !== undefined && typeof d.sideBySide !== "boolean") ||
       (d.collapseHunks !== undefined && typeof d.collapseHunks !== "boolean") ||
+      (d.fallbackToCurrent !== undefined && typeof d.fallbackToCurrent !== "boolean") ||
       typeof d.filePaths !== "string" || !["Smart", "Full", "Filename"].includes(d.filePaths)) return;
   return { dockWidth: d.dockWidth, lineNumbers: d.lineNumbers,
     filePaths: d.filePaths as DiffSettings["filePaths"], collapseFiles: d.collapseFiles,
     rememberWidth: d.rememberWidth, autoOpen: d.autoOpen, maximized: d.maximized ?? false,
     wrapLines: d.wrapLines ?? false, sideBySide: d.sideBySide ?? false,
-    collapseHunks: d.collapseHunks ?? false };
+    collapseHunks: d.collapseHunks ?? false, fallbackToCurrent: d.fallbackToCurrent ?? false };
 }
 
 export function restoreSettings(entries: readonly { type: string; customType?: string; data?: unknown }[]): DiffSettings {
@@ -69,6 +71,7 @@ export const SETTING_ITEMS = [
   { id: "wrapLines", label: "Wrap long lines" },
   { id: "sideBySide", label: "Side-by-side view" },
   { id: "collapseHunks", label: "Collapse hunks by default" },
+  { id: "fallbackToCurrent", label: "Fallback to Current (Git)" },
 ] as const;
 
 export class DiffSettingsComponent implements Component {
@@ -140,6 +143,9 @@ export class DiffSettingsComponent implements Component {
         valueStr = isSelected ? this.theme.fg("accent", raw) : this.theme.fg("muted", raw);
       } else if (item.id === "collapseHunks") {
         const raw = this.settings.collapseHunks ? "On" : "Off";
+        valueStr = isSelected ? this.theme.fg("accent", raw) : this.theme.fg("muted", raw);
+      } else if (item.id === "fallbackToCurrent") {
+        const raw = this.settings.fallbackToCurrent ? "On" : "Off";
         valueStr = isSelected ? this.theme.fg("accent", raw) : this.theme.fg("muted", raw);
       } else {
         const raw = this.settings.autoOpen ? "On" : "Off";
@@ -279,6 +285,12 @@ export class DiffSettingsComponent implements Component {
         this.tui.requestRender();
         return;
       }
+      if (this.selectedIndex === 10) {
+        this.settings = { ...this.settings, fallbackToCurrent: !this.settings.fallbackToCurrent };
+        this.onChange(this.settings);
+        this.tui.requestRender();
+        return;
+      }
       return;
     }
 
@@ -338,6 +350,12 @@ export class DiffSettingsComponent implements Component {
       }
       if (this.selectedIndex === 9) {
         this.settings = { ...this.settings, collapseHunks: !this.settings.collapseHunks };
+        this.onChange(this.settings);
+        this.tui.requestRender();
+        return;
+      }
+      if (this.selectedIndex === 10) {
+        this.settings = { ...this.settings, fallbackToCurrent: !this.settings.fallbackToCurrent };
         this.onChange(this.settings);
         this.tui.requestRender();
         return;

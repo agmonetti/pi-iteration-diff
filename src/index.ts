@@ -3,6 +3,7 @@ import { truncateToWidth } from "@earendil-works/pi-tui";
 import { mountDock, type DockHandle } from "./ui/layout-adapter.js";
 import { DiffPanel, type Actions, type Role } from "./ui/diff-panel.js";
 import { createClipboardWriter } from "./ui/clipboard.js";
+import { openInExternalEditor, type EditorTui } from "./ui/editor-opener.js";
 import { createCurrentGitView, createHistoryWindowView, createIterationView } from "./diffs/iteration-diff.js";
 import { registerCaptureLifecycle } from "./lifecycle/pi-lifecycle.js";
 import { captureWorkspacePaths, workspaceRoot } from "./snapshots/capture.js";
@@ -38,6 +39,7 @@ export default function iterationDiff(pi: ExtensionAPI): void {
     wrapLines = savedWidth?.wrapLines,
     sideBySide = savedWidth?.sideBySide,
     collapseHunks = savedWidth?.collapseHunks,
+    fallbackToCurrent = savedWidth?.fallbackToCurrent,
   ): void => {
     const value = { dockWidth: settings.rememberWidth ? settings.dockWidth : (savedWidth?.dockWidth ?? settings.dockWidth),
       rememberWidth: settings.rememberWidth,
@@ -45,11 +47,12 @@ export default function iterationDiff(pi: ExtensionAPI): void {
       ...(maximized !== undefined ? { maximized } : {}),
       ...(wrapLines !== undefined ? { wrapLines } : {}),
       ...(sideBySide !== undefined ? { sideBySide } : {}),
-      ...(collapseHunks !== undefined ? { collapseHunks } : {}) };
+      ...(collapseHunks !== undefined ? { collapseHunks } : {}),
+      ...(fallbackToCurrent !== undefined ? { fallbackToCurrent } : {}) };
     if (savedWidth?.dockWidth === value.dockWidth && savedWidth.rememberWidth === value.rememberWidth &&
         savedWidth.autoOpen === value.autoOpen && savedWidth.maximized === value.maximized &&
         savedWidth.wrapLines === value.wrapLines && savedWidth.sideBySide === value.sideBySide &&
-        savedWidth.collapseHunks === value.collapseHunks) return;
+        savedWidth.collapseHunks === value.collapseHunks && savedWidth.fallbackToCurrent === value.fallbackToCurrent) return;
     try { saveDockWidth(value); savedWidth = value; }
     catch { ctx?.ui.notify("Local diff preferences could not be saved; changes apply only in memory", "warning"); }
   };
@@ -176,7 +179,7 @@ export default function iterationDiff(pi: ExtensionAPI): void {
 
   const sharedActions = (
     ctx: ExtensionContext,
-    tui: Parameters<typeof createClipboardWriter>[0],
+    tui: Partial<EditorTui>,
     hooks: Pick<Actions, "render" | "editor" | "close" | "resize" | "setDockWidth" | "resizeEnd">,
   ): Actions => ({
     ...hooks,
@@ -197,6 +200,15 @@ export default function iterationDiff(pi: ExtensionAPI): void {
     promptComment: async (intent) => {
       if (typeof ctx.ui.input !== "function") return undefined;
       return ctx.ui.input(`${intent.toUpperCase()} comment`, "Optional note for Pi...");
+    },
+    openInEditor: async (filePath, line) => {
+      const root = capture.scope?.root ?? await workspaceRoot(ctx.cwd);
+      const safeTui: EditorTui = {
+        stop: () => tui.stop?.(),
+        start: () => tui.start?.(),
+        requestRender: (force) => tui.requestRender?.(force),
+      };
+      return openInExternalEditor(root, filePath, line, safeTui);
     },
     style: styleFor(ctx),
   });
@@ -225,6 +237,9 @@ export default function iterationDiff(pi: ExtensionAPI): void {
         modalPanel.focused = true;
         shownState = undefined;
         refresh();
+        if (settings.fallbackToCurrent && capture.state.state === "unavailable" && !capture.state.window) {
+          applySource(ctx, { kind: "current" });
+        }
         return modalPanel;
       });
     } finally {
@@ -284,6 +299,9 @@ export default function iterationDiff(pi: ExtensionAPI): void {
             resizeEnd: rememberWidth,
           }), settings);
           refresh();
+          if (!automatic && settings.fallbackToCurrent && capture.state.state === "unavailable" && !capture.state.window) {
+            applySource(ctx, { kind: "current" });
+          }
           dock = mountDock(tui, panel, settings.dockWidth / 100, settings.maximized);
           return { dispose: close, invalidate() {}, render(width) {
             // Polling by identity also covers state changes while a prior render was queued.
@@ -325,7 +343,8 @@ export default function iterationDiff(pi: ExtensionAPI): void {
       const version = settingsGeneration;
       const previous = { dockWidth: settings.dockWidth, rememberWidth: settings.rememberWidth,
         autoOpen: settings.autoOpen, maximized: settings.maximized, wrapLines: settings.wrapLines,
-        sideBySide: settings.sideBySide, collapseHunks: settings.collapseHunks };
+        sideBySide: settings.sideBySide, collapseHunks: settings.collapseHunks,
+        fallbackToCurrent: settings.fallbackToCurrent };
       await showDiffSettings(ctx, settings, next => {
         if (version !== settingsGeneration) return;
         if (!previous.rememberWidth && next.rememberWidth &&
@@ -339,8 +358,8 @@ export default function iterationDiff(pi: ExtensionAPI): void {
         persist(ctx);
         if (next.autoOpen !== previous.autoOpen || next.maximized !== previous.maximized ||
             next.wrapLines !== previous.wrapLines || next.sideBySide !== previous.sideBySide ||
-            next.collapseHunks !== previous.collapseHunks) {
-          saveWidth(ctx, next.autoOpen, next.maximized, next.wrapLines, next.sideBySide, next.collapseHunks);
+            next.collapseHunks !== previous.collapseHunks || next.fallbackToCurrent !== previous.fallbackToCurrent) {
+          saveWidth(ctx, next.autoOpen, next.maximized, next.wrapLines, next.sideBySide, next.collapseHunks, next.fallbackToCurrent);
         }
       });
       if (version === settingsGeneration) {
@@ -357,8 +376,9 @@ export default function iterationDiff(pi: ExtensionAPI): void {
             settings.wrapLines !== previous.wrapLines ||
             settings.sideBySide !== previous.sideBySide ||
             settings.collapseHunks !== previous.collapseHunks ||
+            settings.fallbackToCurrent !== previous.fallbackToCurrent ||
             (settings.autoOpen && savedWidth?.autoOpen === undefined)) {
-          saveWidth(ctx, settings.autoOpen, settings.maximized, settings.wrapLines, settings.sideBySide, settings.collapseHunks);
+          saveWidth(ctx, settings.autoOpen, settings.maximized, settings.wrapLines, settings.sideBySide, settings.collapseHunks, settings.fallbackToCurrent);
         }
         if (!settings.rememberWidth && !dock) settings = { ...settings, dockWidth: DEFAULT_SETTINGS.dockWidth };
       }
@@ -377,6 +397,7 @@ export default function iterationDiff(pi: ExtensionAPI): void {
         wrapLines: loaded.value.wrapLines ?? settings.wrapLines,
         sideBySide: loaded.value.sideBySide ?? settings.sideBySide,
         collapseHunks: loaded.value.collapseHunks ?? settings.collapseHunks,
+        fallbackToCurrent: loaded.value.fallbackToCurrent ?? settings.fallbackToCurrent,
         dockWidth: loaded.value.rememberWidth ? loaded.value.dockWidth : DEFAULT_SETTINGS.dockWidth };
     } else {
       savedWidth = undefined;

@@ -117,6 +117,8 @@ export type Actions = {
   loadGitStatus?(paths: readonly string[]): ReadonlyMap<string, GitFileStatus> | Promise<ReadonlyMap<string, GitFileStatus>>;
   /** Optional comment input for staged FIX / DISCUSS feedback. */
   promptComment?(intent: FeedbackIntent): Promise<string | undefined>;
+  /** Open the file under cursor in $VISUAL / $EDITOR at the exact 1-based line. */
+  openInEditor?(filePath: string, line?: number): boolean | string | Promise<boolean | string>;
 };
 
 export type Entry =
@@ -202,7 +204,7 @@ export function localizeNotice(text: string): string {
     return text.replace("Captura no disponible:", "Capture unavailable:");
   }
   if (text.startsWith("No hay una captura de iteración disponible.")) {
-    return "No iteration capture available.";
+    return "No iteration capture available yet. Press s for Current (HEAD).";
   }
   if (text.startsWith("Captura invalidada por cambio de sesión o raíz.")) {
     return "Capture invalidated by session or root change.";
@@ -902,7 +904,9 @@ export class DiffPanel extends VStack implements Component, Focusable {
         group.lines.push(entry.row.text);
       } else if (entry.kind === "row") {
         group.rows.push(entry.row);
-        const prefix = entry.row.kind === "added" ? "+" : entry.row.kind === "removed" ? "-" : " ";
+        let prefix = " ";
+        if (entry.row.kind === "added") prefix = "+";
+        else if (entry.row.kind === "removed") prefix = "-";
         group.lines.push(`${prefix}${entry.row.text}`);
       } else if (entry.left && entry.right && entry.left === entry.right) {
         group.rows.push(entry.left);
@@ -1298,9 +1302,10 @@ export class DiffPanel extends VStack implements Component, Focusable {
       ?? { start: segment * available, width: available };
     const codePart = segmentSpan.width > 0
       ? sliceByColumn(safeText(row.text), segmentSpan.start, segmentSpan.width, true) : "";
-    const codeStyled = row.kind === "added" ? this.actions.style("added", codePart)
-      : row.kind === "removed" ? this.actions.style("removed", codePart)
-      : this.actions.style("text", codePart);
+    let contRole: Role = "text";
+    if (row.kind === "added") contRole = "added";
+    else if (row.kind === "removed") contRole = "removed";
+    const codeStyled = this.actions.style(contRole, codePart);
 
     const content = `${numStr}${markStr} ${codeStyled}`;
     if (selected) {
@@ -1477,7 +1482,9 @@ export class DiffPanel extends VStack implements Component, Focusable {
     // 5. Code Row
     const { row } = entry;
     const lineNumber = row.kind === "removed" ? row.oldLine : row.newLine;
-    const mark = row.kind === "added" ? "+" : row.kind === "removed" ? "-" : " ";
+    let mark = " ";
+    if (row.kind === "added") mark = "+";
+    else if (row.kind === "removed") mark = "-";
 
     let numStr = "";
     if (this.preferences.lineNumbers) {
@@ -1550,6 +1557,47 @@ export class DiffPanel extends VStack implements Component, Focusable {
     const bottom = top + (this.displayRows[this.cursor] ?? 1) - 1;
     if (top < this.body.scrollTop) this.body.scrollTo(top);
     else if (bottom >= this.body.scrollTop + height) this.body.scrollTo(Math.max(top, bottom - height + 1));
+  }
+
+  private openCursorInEditor(): void {
+    const opener = this.actions.openInEditor;
+    if (!opener) {
+      this.actions.notify?.("External editor opener is unavailable", "warning");
+      return;
+    }
+    const entry = this.diffEntries[this.cursor];
+    const file = entry && "file" in entry ? entry.file : undefined;
+    if (!file) {
+      this.actions.notify?.("Move cursor to a file or diff line first", "warning");
+      return;
+    }
+    let line: number | undefined;
+    if (entry.kind === "row") {
+      line = entry.row.newLine ?? entry.row.oldLine;
+    } else if (entry.kind === "sbs_row") {
+      line = entry.right?.newLine ?? entry.left?.oldLine;
+    } else if (entry.kind === "hunk") {
+      const match = entry.row.text.match(/\+(\d+)/);
+      if (match) line = Number.parseInt(match[1] ?? "", 10);
+    }
+    const report = (res: boolean | string): void => {
+      if (res === true) {
+        this.actions.notify?.(`Opened ${file.path}${line ? `:${line}` : ""}`, "info");
+      } else {
+        this.actions.notify?.(typeof res === "string" && res.trim() ? res : "Could not open file in editor", "warning");
+      }
+    };
+    try {
+      const result = opener(file.path, line);
+      if (result && typeof (result as Promise<unknown>).then === "function") {
+        void (result as Promise<boolean | string>).then(report,
+          err => report(err instanceof Error ? err.message : "Could not open file in editor"));
+      } else {
+        report(result as boolean | string);
+      }
+    } catch (err) {
+      report(err instanceof Error ? err.message : "Could not open file in editor");
+    }
   }
 
   private toggle(): void {
@@ -1646,6 +1694,7 @@ export class DiffPanel extends VStack implements Component, Focusable {
     }
     if (data === "z") { this.toggleHunkCollapse(); return; }
     if (data === "Z") { this.toggleAllHunksInFile(); return; }
+    if (data === "o") { this.openCursorInEditor(); return; }
     if (data === "c") { this.copySelection(); return; }
     if (data === "C") { this.copyWholeDiff(); return; }
 
