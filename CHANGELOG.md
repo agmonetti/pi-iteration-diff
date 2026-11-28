@@ -5,6 +5,23 @@ All notable changes to `pi-iteration-diff` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-11-27
+
+### Added
+
+- **Binary, symlink, and rename support**: Tracks binary files across common formats (format, size, and SHA-256 up to 64 MiB via streaming hash), internal workspace symlinks by target, and exact/modified file renames (`≥ 50%` similarity) with provenance in diff headers and context exports.
+- **Diff sources & non-Git workspaces**: Press `s` to cycle `Last iteration`, read-only `Current (HEAD)`, and in-memory iteration `History` (last 10 windows); supports safe directory capture outside Git repositories and an opt-in `Fallback to Current (Git)` setting.
+- **Git status toggle (`g`)**: Displays per-file Git state (`committed`, `staged`, `uncommitted`, `staged+uncommitted`, `untracked`, `not git`) and a header summary without mutating the Git index.
+- **Structured `FIX` / `DISCUSS` feedback**: Stage multiple selections across files (`f` / `?`), attach optional notes (`m`), clear staged items (`X`), and append all staged items to the native editor draft (`a`) without auto-sending.
+- **Side-by-side view (`v`) and foldable hunks (`z` / `Z`)**: Toggle aligned two-column diffs and collapse individual or all hunks, with persistent `/diff-settings` defaults.
+- **Interactive modal fallback**: Automatically opens the full interactive diff view via `ctx.ui.custom()` on manual `/diff` or `F6` when the terminal is narrower than 90 columns, in non-fullscreen mode, or when `layoutRoot` is occupied.
+- **External editor opener (`o`), in-panel search (`/` + `n`/`N`), and shortcut cheatsheet (`H` / `F1`)**: Jump directly to `file:line` in `$VISUAL` / `$EDITOR`, search across file paths and diff lines, and view an in-panel keybinding reference.
+
+### Changed
+
+- **Scalable capture & diff engine**: Replaced quadratic diff limits with a Patience + linear-space Myers pipeline and lossless block fallback; increased capture and viewer ceilings with bounded 16-worker concurrency.
+- **Prompt attribution**: Interactive prompts with attached images and transformed prompt templates now verify as individual iterations.
+
 ## [0.1.3] - 2026-11-14
 
 ### Added
