@@ -1,5 +1,31 @@
 # PROGRESS.md — Project Living Log
 
+### 2026-11-27 — Sources, non-Git workspaces, image/template verification, Git status (`g`), FIX/DISCUSS staging, side-by-side (`v`), foldable hunks (`z`/`Z`), and modal fallback
+
+**Changed**
+- `src/snapshots/git-ops.ts` (new), `src/snapshots/capture.ts`: added read-only `getGitFileStatuses()` (`committed`, `staged`, `unstaged`, `staged+unstaged`, `untracked`, `ignored`, `not-git` via `git status --porcelain=v1 -z` without mutating Git state), read-only `captureCurrentGitDiff()` (dirty-path `HEAD` vs working tree via `git ls-tree` + `git cat-file --batch` + `captureWorkspacePaths`), and safe non-Git workspace enumeration (`workspaceRoot` + bounded `enumerateNonGitWorkspace` skipping `.git`/`node_modules`/etc. while keeping descriptor/parent/symlink containment). Committed in `950f610`.
+- `src/lifecycle/iteration-capture.ts`, `src/lifecycle/pi-lifecycle.ts`: verified idle interactive prompts with image attachments and transformed/templated prompts while keeping late, custom, and extension-sourced starts fail-closed; added bounded per-scope in-memory iteration history (`history`, max 10 windows, cleared on scope invalidation). Committed in `11800a2`.
+- `src/review/feedback.ts` (new), `src/diffs/iteration-diff.ts`, `src/ui/diff-panel.ts`, `src/index.ts`: added `ReviewQueue` for multi-snippet `FIX` (`f`) / `DISCUSS` (`?`) staging with optional comments (`m`), clear (`X`), stale tagging, and draft-preserving flush (`a`); added live Git status toggle hotkey (`g`) with per-file badges and header summary; added source cycling hotkey (`s`) across `Last iteration` → `Current (HEAD)` → `History #N`. Committed in `ce51f01`.
+- `src/ui/diff-panel.ts`, `src/ui/diff-settings.ts`, `src/ui/dock-width-store.ts`, `src/index.ts`: added Side-by-Side diff view (`v` hotkey + `Side-by-side view` setting, aligned `old | new` columns with Unicode width safety and `a`/`c` parity) and collapsible hunks (`z`/`Z` hotkeys + `Collapse hunks by default` setting, persisted in `iteration-diff.json`). Committed in `87ea44b`.
+- `src/index.ts`: added interactive modal fallback via `ctx.ui.custom()` when manual `/diff` or `F6` runs in narrow (`< 90` cols), non-fullscreen regular TUI, or occupied foreign `layoutRoot` environments (never hijacking auto-open or replacing a foreign `layoutRoot`). Committed in `f099ecb`.
+- Tests added/updated: `tests/git-ops.test.ts`, `tests/review-feedback.test.ts`, `tests/diff-views-fold.test.ts`, `tests/diff-modal-fallback.test.ts`, `tests/iteration-capture.test.ts`, `tests/lifecycle-capture.test.ts`.
+- `README.md`: documented all new hotkeys, settings, features, and removed the resolved collapsible-lines Next steps item (preserving the pre-existing uncommitted line-1 edit).
+
+**Executed Tests**
+| Command / case | Environment | Result | Evidence |
+|---|---|---|---|
+| `npm run check` | Arch Linux, Node v26.13.1 | PASS | `tsc --noEmit` clean; 222 tests passed, 0 failed (9.59s) |
+| Native macOS / Windows CI & interactive Pi/Herdr manual validation | Local Linux host | NOT RUN | Automated Linux suite only; cross-platform CI and live Pi/Herdr verification pending |
+
+**Failures / limits / decisions**
+- `gitTopLevel` initially swallowed `enumeration-limit` from the stdout-cap portability test; fixed to rethrow both `capture-cancelled-or-timeout` and `enumeration-limit`.
+- `tests/review-feedback.test.ts` initially inherited the host's `PI_CODING_AGENT_DIR`; isolated with `mkdtemp` + `finally` cleanup.
+- Auto-open intentionally does not trigger the modal fallback so background completions never hijack focus.
+- Pre-existing uncommitted line-1 heading edit in `README.md` preserved and excluded from commits.
+
+**Next Step**
+- Run cross-platform CI (Linux/macOS/Windows) and manual Pi/Herdr validation, then prepare the next release tag if desired.
+
 ### 2026-11-27 — Real capture and diff engine support (binaries, symlinks, renames, scalable diff/limits, FR-19)
 
 **Changed**

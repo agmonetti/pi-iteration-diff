@@ -16,32 +16,38 @@ For project-local installation, add `-l`.
 
 ## Features
 
-- **Iteration-scoped diffs** — see what changed during the last request, separate from previous uncommitted work.
-- **Git-safe** — never stages, commits, stashes, or modifies your Git index.
-- **Side-by-side dock** — explore changes alongside Pi's conversation and editor, with adjustable width and auto-close when sending your next message.
-- **Keyboard & mouse** — navigate files, expand hunks, select line ranges, and pan horizontally.
-- **Selective feedback** — append selected changes as formatted diff excerpts to your existing prompt, without auto-sending.
-- **Clipboard export** — copy the current selection or the whole iteration diff as plain text, without touching the draft or leaving Pi.
-- **Persistent width** — keep your preferred dock size across sessions and projects.
+- **Iteration-scoped diffs & sources** — review the last completed request by default, or press `s` to cycle `Last iteration` → `Current (HEAD)` → in-memory `History`, even in non-Git directories.
+- **Git-safe + live Git status (`g`)** — never stages, commits, stashes, or modifies your Git index; press `g` to see per-file Git status (`committed`, `staged`, `uncommitted`, `staged+uncommitted`, `untracked`, `not git`).
+- **Side-by-side dock + modal fallback** — explore changes alongside Pi's conversation and editor, with automatic interactive modal fallback on narrow (`< 90` cols), non-fullscreen, or occupied layouts.
+- **Unified & side-by-side views (`v`) + foldable hunks (`z`/`Z`)** — switch views on the fly, collapse hunks, wrap long lines, or pan horizontally.
+- **Structured `FIX` / `DISCUSS` feedback (`f`/`?`/`m`/`a`)** — stage multiple excerpts with optional comments across files and append them to your existing prompt without auto-sending.
+- **Clipboard export (`c`/`C`)** — copy the current selection or the whole iteration diff as plain text, without touching the draft or leaving Pi.
+- **Persistent preferences** — keep your preferred dock width and display settings across sessions and projects.
 
 ## Usage
 
 | Action | Command / Key |
 |---|---|
-| Open / close dock | `/diff` |
+| Open / close dock (or modal fallback) | `/diff` |
 | Open / focus dock | `F6` |
 | Settings | `/diff-settings` |
 | Navigate | `↑` / `↓` |
 | Extend selection | `Shift+↑` / `Shift+↓` |
-| Jump between files | `[` / `]` |
-| Expand / collapse | `Enter` or click |
-| Append selection to prompt | `a` |
+| Jump between files / hunks | `[` / `]` · `{` / `}` |
+| Expand / collapse file or select hunk | `Enter` or click |
+| Fold / unfold hunk (or all hunks in file) | `z` / `Z` |
+| Toggle side-by-side / unified view | `v` |
+| Toggle Git status badges per file | `g` |
+| Cycle diff source (`Last` / `Current` / `History`) | `s` |
+| Stage selection as `FIX` / `DISCUSS` | `f` / `?` |
+| Attach comment to staged item / clear staged | `m` / `X` |
+| Append staged items (or selection) to prompt | `a` |
 | Copy selection / cursor line | `c` |
 | Copy whole iteration diff | `C` |
 | Horizontal pan | `←` / `→` or `h` / `l` |
 | Resize dock | `Ctrl+←` / `Ctrl+→` |
-| Return to editor / close maximized dock | `Esc` |
-| Close dock | `q` |
+| Return to editor / close maximized or modal view | `Esc` |
+| Close dock / modal | `q` |
 
 ## Configuration
 
@@ -55,6 +61,8 @@ Configure the dock using `/diff-settings`.
 | File paths | Smart | Smart / Full / Filename |
 | Collapse files | On | On / Off |
 | Wrap long lines | Off | On / Off |
+| Side-by-side view | Off | On / Off |
+| Collapse hunks by default | Off | On / Off |
 | Dock width | 45% | 30–60% |
 | Remember dock width | On | On / Off |
 
@@ -86,9 +94,6 @@ Clipboard delivery uses Pi's own fullscreen clipboard path first, which selects 
 - Internal workspace symlinks are tracked by link target without following the link, supporting creation, deletion, retargeting, renames, and symlink↔file transitions. External symlinks, hardlinks, submodules, and special files remain rejected as partial for workspace containment.
 - Rename detection pairs exact matches (text, binary, symlink) and modified text renames at ≥50% line similarity (bounded to 200×200 unmatched candidates in massive refactors).
 - Files changed or deleted during capture may produce partial results. Capture limits text files to 8 MiB each and 128 MiB total (up to 50,000 files, 10s timeout); the viewer supports up to 500 files, 16 MiB and 200,000 combined lines per file (128 MiB / 500,000 lines total), and up to 25,000 expanded rows per file (100,000 total). Difficult diffs use Patience anchoring + linear-space Myers and degrade to lossless block hunks instead of failing with `Diff unavailable`. Exceeding hard byte/line limits on eligible text is still reported honestly.
-
-## Next steps
-- Add colapsable lines as a config option
 
 ## License
 
