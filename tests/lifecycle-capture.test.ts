@@ -69,10 +69,14 @@ for (const scenario of ["tools", "steer", "followUp", "retry", "abort", "error",
           const tool = scenario === "tools" ? tools[call - 1] : undefined;
           const error = scenario === "error" || scenario === "retry" && call === 1;
           const aborted = !!options?.signal?.aborted;
+          let stopReason: AssistantMessage["stopReason"] = "stop";
+          if (aborted) stopReason = "aborted";
+          else if (error) stopReason = "error";
+          else if (tool) stopReason = "toolUse";
           const message: AssistantMessage = { role: "assistant", api: model.api, provider: model.provider, model: model.id, timestamp: Date.now(),
             content: tool ? [{ type: "toolCall", id: `m1-${call}`, ...tool }] : [{ type: "text", text: "done" }],
             usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
-            stopReason: aborted ? "aborted" : error ? "error" : tool ? "toolUse" : "stop",
+            stopReason,
             ...(error ? { errorMessage: scenario === "retry" ? "429 rate limit exceeded" : "non-retryable fixture failure" } : {}) };
           if (aborted || error) stream.push({ type: "error", reason: aborted ? "aborted" : "error", error: message });
           else stream.push({ type: "done", reason: tool ? "toolUse" : "stop", message });
@@ -109,8 +113,6 @@ for (const scenario of ["tools", "steer", "followUp", "retry", "abort", "error",
       assert.equal(result.id.root, w.root);
       if (scenario === "steer" || scenario === "followUp") {
         assert.equal(state.state, "unavailable"); assert.equal(result.attribution, "grouped"); assert.equal(result.inputCount, 2);
-      } else if (scenario === "transformed") {
-        assert.equal(state.state, "unavailable"); assert.equal(result.attribution, "unverified");
       } else if (scenario === "abort" || scenario === "error") {
         assert.equal(state.state, "unavailable"); assert.equal(result.status, scenario === "abort" ? "cancelled" : "failed");
       } else {

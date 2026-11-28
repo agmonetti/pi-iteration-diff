@@ -18,11 +18,14 @@ export type CaptureState =
   | { readonly state: "capturing"; readonly id: WindowId }
   | { readonly state: "individual"; readonly window: CapturedWindow };
 
+const MAX_HISTORY = 10;
+
 type Capture = (root: string, signal: AbortSignal) => Promise<Snapshot>;
 interface Candidate {
   readonly abort: AbortController;
   readonly baseline: Promise<Snapshot>;
   readonly fingerprint?: string;
+  readonly interactive: boolean;
   grouped: boolean;
   inputs: number;
 }
@@ -39,14 +42,15 @@ export function inputFingerprint(text: string): string {
   return createHash("sha256").update(text).digest("hex");
 }
 
-/** No Pi/UI imports. Single observable window; never a per-turn or tool-based baseline. */
+/** No Pi/UI imports. Single observable window + bounded per-scope history; never per-turn or tool-based. */
 export class IterationCapture {
   private readonly runtimeEpoch = randomUUID();
   private sequence = 0;
-  private scope?: CaptureScope;
+  private currentScope?: CaptureScope;
   private candidate?: Candidate;
   private active?: Active;
   private current: CaptureState = { state: "unavailable", reason: "no-capture" };
+  private windows: CapturedWindow[] = [];
   private readonly capture: Capture;
 
   constructor(limits: Partial<CaptureLimits> = {}, capture?: Capture) {
@@ -60,6 +64,9 @@ export class IterationCapture {
   }
 
   get state(): CaptureState { return this.current; }
+  get scope(): CaptureScope | undefined { return this.currentScope; }
+  /** Bounded in-memory history of completed windows in the active scope (newest first). */
+  get history(): readonly CapturedWindow[] { return this.windows; }
 
   /** Synchronous invalidation must precede any asynchronous session/root resolution. */
   invalidate(reason = "scope-invalidated"): void {
@@ -67,41 +74,44 @@ export class IterationCapture {
     this.active?.abort.abort();
     this.candidate = undefined;
     this.active = undefined;
-    this.scope = undefined;
+    this.currentScope = undefined;
+    this.windows = [];
     this.current = { state: "unavailable", reason };
   }
 
   setScope(scope: CaptureScope): void {
-    if (scope.sessionId === this.scope?.sessionId && scope.root === this.scope.root) return;
+    if (scope.sessionId === this.currentScope?.sessionId && scope.root === this.currentScope.root) return;
     this.invalidate();
-    this.scope = scope;
+    this.currentScope = scope;
   }
 
-  private start(fingerprint?: string): Candidate | undefined {
-    if (!this.scope) return;
-    const root = this.scope.root;
+  private start(fingerprint?: string, interactive = false): Candidate | undefined {
+    if (!this.currentScope) return;
+    const root = this.currentScope.root;
     const abort = new AbortController();
     const baseline = this.capture(root, abort.signal).catch((): Snapshot => ({ root, startedAt: Date.now(), finishedAt: Date.now(),
       files: new Map(), omitted: new Map(), enumerationComplete: false, bytes: 0, issues: ["capture-failed"] }));
-    return { abort, baseline, fingerprint, grouped: false, inputs: 1 };
+    return { abort, baseline, fingerprint, interactive, grouped: false, inputs: 1 };
   }
 
-  async input(text: string, idle: boolean, source: "interactive" | "rpc" | "extension", streaming: boolean, hasImages = false): Promise<void> {
+  async input(text: string, idle: boolean, source: "interactive" | "rpc" | "extension", streaming: boolean, _hasImages = false): Promise<void> {
     if (this.active) { this.active.grouped = true; this.active.inputs++; return; }
     if (this.candidate && (!idle || streaming)) { this.candidate.grouped = true; this.candidate.inputs++; return; }
     this.candidate?.abort.abort();
     // Release the previous result before allocating another endpoint pair; consumed inputs publish nothing.
     this.current = { state: "unavailable", reason: "input-not-confirmed" };
-    const candidate = this.start(idle && !streaming && source !== "extension" && !hasImages ? inputFingerprint(text) : undefined);
+    const interactive = idle && !streaming && source !== "extension";
+    const candidate = this.start(interactive ? inputFingerprint(text) : undefined, interactive);
     this.candidate = candidate;
     if (candidate) await candidate.baseline;
   }
 
   async beforeStart(prompt?: string): Promise<void> {
-    if (!this.scope) return;
+    if (!this.currentScope) return;
     if (this.active) { this.active.grouped = true; return; }
     const fingerprint = prompt === undefined ? undefined : inputFingerprint(prompt);
-    const matched = fingerprint !== undefined && fingerprint === this.candidate?.fingerprint;
+    // Exact fingerprint match OR an idle interactive candidate whose prompt was transformed/templated before start.
+    const matched = fingerprint !== undefined && Boolean(this.candidate?.interactive) && !this.candidate?.grouped;
     let candidate = this.candidate;
     if (!matched) {
       const previous = candidate;
@@ -114,7 +124,7 @@ export class IterationCapture {
     }
     this.candidate = undefined;
     if (!candidate) return;
-    const active: Active = { ...candidate, id: { ...this.scope, runtimeEpoch: this.runtimeEpoch, sequence: ++this.sequence },
+    const active: Active = { ...candidate, id: { ...this.currentScope, runtimeEpoch: this.runtimeEpoch, sequence: ++this.sequence },
       expected: fingerprint, unverified: !matched, users: 0, outcome: "completed", closing: false };
     this.active = active;
     this.current = { state: "capturing", id: active.id };
@@ -142,12 +152,28 @@ export class IterationCapture {
       enumerationComplete: false, bytes: 0, issues: ["capture-failed"] }; }
     if (this.active !== active || active.abort.signal.aborted) return;
     const delta = compareSnapshots(before, after);
-    const attribution = active.grouped ? "grouped" : active.unverified || active.users !== 1 ? "unverified" : "individual";
-    const status = aborted || active.outcome === "aborted" ? "cancelled" : active.outcome === "error" ? "failed" :
-      delta.status === "partial" || attribution === "unverified" ? "partial" : "complete";
+    let attribution: CapturedWindow["attribution"];
+    if (active.grouped) attribution = "grouped";
+    else if (active.unverified || active.users !== 1) attribution = "unverified";
+    else attribution = "individual";
+
+    let status: CapturedWindow["status"];
+    if (aborted || active.outcome === "aborted") status = "cancelled";
+    else if (active.outcome === "error") status = "failed";
+    else if (delta.status === "partial" || attribution === "unverified") status = "partial";
+    else status = "complete";
+
     const window: CapturedWindow = { id: active.id, attribution, status, inputCount: active.inputs, before, after, delta };
     this.active = undefined;
-    this.current = attribution === "individual" && status === "complete" ? { state: "individual", window } :
-      { state: "unavailable", reason: attribution === "grouped" ? "grouped-window" : status === "complete" ? "unverified" : status, window };
+    this.windows = [window, ...this.windows].slice(0, MAX_HISTORY);
+    if (attribution === "individual" && status === "complete") {
+      this.current = { state: "individual", window };
+    } else {
+      let reason: string;
+      if (attribution === "grouped") reason = "grouped-window";
+      else if (status === "complete") reason = "unverified";
+      else reason = status;
+      this.current = { state: "unavailable", reason, window };
+    }
   }
 }

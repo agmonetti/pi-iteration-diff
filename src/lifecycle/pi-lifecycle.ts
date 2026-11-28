@@ -53,8 +53,12 @@ export function registerCaptureLifecycle(pi: ExtensionAPI, limits: Partial<Captu
     if (key !== contextKey(ctx)) { invalidate("session-or-workspace-changed"); return; }
     if (event.message.role !== "user") return;
     const content = event.message.content;
-    const text = typeof content === "string" ? content : content.every(part => part.type === "text") ?
-      content.map(part => part.type === "text" ? part.text : "").join("") : undefined;
+    let text: string | undefined;
+    if (typeof content === "string") {
+      text = content;
+    } else if (content.every(part => part.type === "text" || part.type === "image")) {
+      text = content.map(part => (part.type === "text" ? part.text : "")).join("");
+    }
     controller.userMessage(text === undefined ? undefined : inputFingerprint(text));
   });
   pi.on("turn_end", event => { controller.outcome(event.outcome); });

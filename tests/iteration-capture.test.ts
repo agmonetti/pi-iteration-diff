@@ -33,16 +33,38 @@ test("candidate input does not publish; confirmed request exposes only its compl
   assert.equal(result.window?.attribution, "individual");
 });
 
-test("late, transformed, custom and extension-sourced starts fail closed", async () => {
-  for (const mode of ["late", "transformed", "custom", "extension", "images"] as const) {
+test("late, custom and extension-sourced starts fail closed while images and transformed templates verify cleanly", async () => {
+  for (const mode of ["late", "custom", "extension"] as const) {
     const capture = controller();
-    if (mode !== "late") await capture.input("request", true, mode === "extension" ? "extension" : "interactive", false, mode === "images");
-    await capture.beforeStart(mode === "custom" ? undefined : mode === "transformed" ? "expanded" : "request");
+    if (mode !== "late") await capture.input("request", true, mode === "extension" ? "extension" : "interactive", false);
+    await capture.beforeStart(mode === "custom" ? undefined : "request");
     capture.userMessage(inputFingerprint("request"));
     await capture.settled(false);
     assert.equal(capture.state.state, "unavailable", mode);
     assert.equal(capture.state.window?.attribution, "unverified", mode);
   }
+  for (const mode of ["images", "transformed"] as const) {
+    const capture = controller();
+    await capture.input("request", true, "interactive", false, mode === "images");
+    const prompt = mode === "transformed" ? "expanded template" : "request";
+    await capture.beforeStart(prompt);
+    capture.userMessage(inputFingerprint(prompt));
+    await capture.settled(false);
+    assert.equal(capture.state.state, "individual", mode);
+    assert.equal(capture.state.window?.attribution, "individual", mode);
+  }
+});
+
+test("bounded per-scope history keeps recent completed windows and clears on scope invalidation", async () => {
+  const capture = controller();
+  for (let i = 0; i < 12; i++) {
+    await begin(capture);
+    await capture.settled(false);
+  }
+  assert.equal(capture.history.length, 10);
+  assert.ok(capture.history[0]!.id.sequence > capture.history[1]!.id.sequence);
+  capture.setScope({ sessionId: "other-session", root: "/fixture" });
+  assert.equal(capture.history.length, 0);
 });
 
 test("abort/error, queued inputs and uncorrelated user messages cannot masquerade as individual success", async () => {
