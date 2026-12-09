@@ -1,5 +1,11 @@
 # PROGRESS.md — Project Living Log
 
+### 2026-12-09 — Fix native Windows test assumptions
+
+- GitHub Actions run `48387810758` on `b6704bb`: Ubuntu and macOS **PASS**, native Windows **FAIL**. The non-Git fixture expected POSIX spelling for a native `readlink` target, and two Current diff tests asserted after a fixed 250 ms although Git runs asynchronously.
+- Use a platform-native relative symlink target in the fixture and reuse bounded polling for the rendered diff and Git badges. The workflow, capture implementation, and test coverage are unchanged.
+- `npm run check`: **PASS**, typecheck and 243 tests on Arch Linux / Node v26.13.1. Native CI on this correction **NOT RUN**; rerun the full matrix after publication.
+
 ### 2026-12-09 — Highlight Keybindings and its footer hints
 
 - The selected Keybindings row and key names in its browse, capture, and reset-confirmation footers use the active theme's accent color. No navigation or storage changes.

@@ -12,6 +12,7 @@ import { ReviewQueue } from "../src/review/feedback.js";
 import type { GitFileStatus } from "../src/snapshots/git-ops.js";
 import { DiffPanel } from "../src/ui/diff-panel.js";
 import { DEFAULT_SETTINGS, SETTINGS_ENTRY } from "../src/ui/diff-settings.js";
+import { waitForPanel } from "./fixtures/wait-for-panel.js";
 import { workspace } from "./fixtures/workspace.js";
 
 class TestTerminal implements Terminal {
@@ -249,22 +250,16 @@ test("end-to-end source cycling (s) and live Git status (g) across Last iteratio
 
     // Press 'g': verify real Git status shows uncommitted + untracked.
     panel.handleInput?.("g");
-    await new Promise(resolve => setTimeout(resolve, 150));
-    screen = panel.render(120).map(stripTerminalSequences).join("\n");
-    assert.ok(screen.includes("[uncommitted]"));
-    assert.ok(screen.includes("[untracked]"));
+    await waitForPanel(panel, /\[uncommitted\][\s\S]*\[untracked\]/);
 
     // Press 's': switch to Current (HEAD)
     panel.handleInput?.("s");
-    await new Promise(resolve => setTimeout(resolve, 250));
-    screen = panel.render(120).map(stripTerminalSequences).join("\n");
-    assert.ok(screen.includes("DIFF · Current (HEAD)"));
+    screen = await waitForPanel(panel, /DIFF · Current \(HEAD\)/);
     assert.ok(screen.includes("base.txt"));
     assert.ok(screen.includes("untracked.txt"));
 
     // Press 's': switch to History #1 (iter1, which only touched base.txt)
     panel.handleInput?.("s");
-    await new Promise(resolve => setTimeout(resolve, 150));
     screen = panel.render(120).map(stripTerminalSequences).join("\n");
     assert.ok(screen.includes("DIFF · History #1 (2/2)"));
     assert.ok(screen.includes("base.txt"));

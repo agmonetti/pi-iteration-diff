@@ -4,12 +4,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { initTheme, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { Container, ScrollView, TuiAltScreen, VStack, stripTerminalSequences, type Component, type Terminal } from "@earendil-works/pi-tui";
+import { Container, ScrollView, TuiAltScreen, VStack, type Component, type Terminal } from "@earendil-works/pi-tui";
 import type { DiffRow } from "../src/diffs/iteration-diff.js";
 import iterationDiff from "../src/index.js";
 import { DiffPanel, localizeNotice } from "../src/ui/diff-panel.js";
 import { DEFAULT_SETTINGS, SETTINGS_ENTRY, parseSettings } from "../src/ui/diff-settings.js";
 import { buildEditorCommand, openInExternalEditor, parseEditorCommand, type EditorSpawner, type EditorTui } from "../src/ui/editor-opener.js";
+import { waitForPanel } from "./fixtures/wait-for-panel.js";
 import { workspace } from "./fixtures/workspace.js";
 
 class TestTerminal implements Terminal {
@@ -177,9 +178,7 @@ test("empty-capture notice hints pressing s, and fallbackToCurrent loads Current
     await dispatch("session_start");
     // Open /diff immediately without any iteration capture!
     await commands.get("diff")!.handler("", ctx);
-    await new Promise(resolve => setTimeout(resolve, 250));
-    const screen = tui.getFocusedComponent()!.render(120).map(stripTerminalSequences).join("\n");
-    assert.ok(screen.includes("DIFF · Current (HEAD)"));
+    const screen = await waitForPanel(tui.getFocusedComponent()!, /DIFF · Current \(HEAD\)/);
     assert.ok(screen.includes("dirty.ts"));
   } finally {
     await dispatch("session_shutdown");

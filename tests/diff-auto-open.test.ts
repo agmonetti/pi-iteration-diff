@@ -16,6 +16,7 @@ import { DEFAULT_SETTINGS, SETTINGS_ENTRY } from "../src/ui/diff-settings.js";
 import { DOCK_WIDTH_FILE } from "../src/ui/dock-width-store.js";
 import { KEYMAP_FILE, saveKeymap } from "../src/ui/keymap-store.js";
 import { ResizableDockRoot } from "../src/ui/layout-adapter.js";
+import { waitForPanel } from "./fixtures/wait-for-panel.js";
 import { workspace } from "./fixtures/workspace.js";
 
 class TestTerminal implements Terminal {
@@ -283,17 +284,6 @@ test("JSON and settings keymaps apply without editing the draft; global changes 
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
-async function waitForPanel(panel: Component, pattern: RegExp): Promise<void> {
-  const until = Date.now() + 4_000;
-  let rendered: string;
-  do {
-    rendered = stripTerminalSequences(panel.render(90).join("\n"));
-    if (pattern.test(rendered)) return;
-    await delay(20);
-  } while (Date.now() < until);
-  assert.match(rendered, pattern);
-}
-
 test("grouping toggles on the same open Current view and restores on tree changes and reload", async () => {
   const dir = await mkdtemp(join(tmpdir(), "diff-grouping-agent-"));
   try {
@@ -310,11 +300,11 @@ test("grouping toggles on the same open Current view and restores on tree change
       await f.shortcuts.get("f6")!(f.ctx);
       const panel = f.tui.getFocusedComponent()!;
       panel.handleInput?.("s");
-      await waitForPanel(panel, /Current \(HEAD\)/);
+      await waitForPanel(panel, /Current \(HEAD\)/, 90);
       const before = panel.render(90);
       const toggleGrouping = ["\x1b[A", "\x1b[A", "\r"];
       await f.settings(toggleGrouping);
-      await waitForPanel(panel, /Current \(HEAD\)[\s\S]*Tracked \(1 file\)[\s\S]*Untracked \(1 file\)/);
+      await waitForPanel(panel, /Current \(HEAD\)[\s\S]*Tracked \(1 file\)[\s\S]*Untracked \(1 file\)/, 90);
       assert.equal(f.tui.getFocusedComponent(), panel);
       assert.equal(f.opens(), 1);
       assert.equal(f.writes(), 0);
@@ -330,14 +320,14 @@ test("grouping toggles on the same open Current view and restores on tree change
       await f.shortcuts.get("f6")!(f.ctx);
       const reopened = f.tui.getFocusedComponent()!;
       reopened.handleInput?.("s");
-      await waitForPanel(reopened, /Current \(HEAD\)[\s\S]*── Untracked/);
+      await waitForPanel(reopened, /Current \(HEAD\)[\s\S]*── Untracked/, 90);
       assert.deepEqual(await readFile(indexPath), indexBefore);
     } finally { await f.close(); }
     const reloaded = await fixture(false, dir);
     try {
       await reloaded.begin(); await reloaded.finish();
       await reloaded.shortcuts.get("f6")!(reloaded.ctx);
-      await waitForPanel(reloaded.tui.getFocusedComponent()!, /── Untracked \(1 file\)/);
+      await waitForPanel(reloaded.tui.getFocusedComponent()!, /── Untracked \(1 file\)/, 90);
     } finally { await reloaded.close(); }
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
@@ -349,7 +339,7 @@ test("grouping is inert with a notice in non-Git workspaces", async () => {
     await f.begin(); await f.finish();
     await f.shortcuts.get("f6")!(f.ctx);
     const panel = f.tui.getFocusedComponent()!;
-    await waitForPanel(panel, /Separate untracked files requires a Git repository\.[\s\S]*change\.txt/);
+    await waitForPanel(panel, /Separate untracked files requires a Git repository\.[\s\S]*change\.txt/, 90);
     assert.doesNotMatch(panel.render(90).join("\n"), /── (Tracked|Untracked) \(/);
   } finally { await f.close(); }
 });

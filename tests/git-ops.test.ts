@@ -76,7 +76,8 @@ test("non-Git workspaces capture safely, skip node_modules, preserve symlink con
     await mkdir(join(dir, "node_modules/pkg"), { recursive: true });
     await writeFile(join(dir, "src/app.ts"), "export const x = 1;\n");
     await writeFile(join(dir, "node_modules/pkg/index.js"), "ignored noise\n");
-    await symlink("src/app.ts", join(dir, "link.ts"));
+    const linkTarget = join("src", "app.ts");
+    await symlink(linkTarget, join(dir, "link.ts"));
 
     const root = await workspaceRoot(dir);
     const before = await captureSnapshot(root);
@@ -84,7 +85,7 @@ test("non-Git workspaces capture safely, skip node_modules, preserve symlink con
     assert.equal(before.files.get("src/app.ts")?.toString(), "export const x = 1;\n");
     assert.equal(before.files.has("node_modules/pkg/index.js"), false);
     assert.equal(before.omitted.get("node_modules/"), "policy");
-    assert.equal(before.symlinks?.get("link.ts"), "src/app.ts");
+    assert.equal(before.symlinks?.get("link.ts"), linkTarget);
 
     await writeFile(join(dir, "src/app.ts"), "export const x = 2;\n");
     const after = await captureSnapshot(root);
