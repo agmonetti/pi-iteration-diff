@@ -1,5 +1,11 @@
 # PROGRESS.md — Project Living Log
 
+### 2026-12-09 — Local rollout for manual validation (Issues #5–#7)
+
+- User authorized pushing `main` and updating only the installed `pi-iteration-diff` package. Its detached checkout fast-forwarded from `9f3662c` to feature tip `3fc5bc5` from the development repository. The pre-existing modified installed `package-lock.json` and the user's diff preferences were verified unchanged; no dependencies or Herdr integration changed.
+- Pre-push `npm run check`: **PASS**, 242 tests and typecheck on Arch Linux, Node v26.13.1. The installed checkout's `tests/pty-smoke.py` also passed in an isolated agent directory with Pi 1.8.0. The running user's session was not reloaded by the test.
+- Next: user runs `/reload` and validates grouping, the F7 toggle, and remapping in their Pi/Herdr session. Manual validation and native CI are not inferred from the local checks. No tag, release, or issue closure requested.
+
 ### 2026-12-09 — User-configurable keybindings (Issue #7, FR-30)
 
 - `src/ui/keymap*.ts`: stable action IDs, terminal key normalization and context-aware conflict validation, per-user `iteration-diff-keys.json`, and the `/diff-settings` submenu for replace, add, unbind and reset. Saving updates the dock only after atomic persistence; malformed, future, oversized and linked files are not overwritten. Presentation preferences are independent. Esc remains an emergency exit.
