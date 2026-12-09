@@ -153,6 +153,10 @@ Classic failure example:
 
 **Do not prefer `git add`, `git stash`, `git commit`, or real index manipulation.** Temporary index is researchable alternative, but must specify if creating objects in `.git/objects`. For MVP evaluate ephemeral snapshots outside repository and limit scope.
 
+### Untracked presentation (issue #5, 2026-12-09)
+
+Group the existing bounded view at review time using Git's read-only porcelain status, rather than using `created` or recording trackedness in snapshots. This makes staged additions tracked and preserves modifications to previously untracked files without suggesting they were created in the iteration. Only current `??` paths are untracked; a historical path that no longer exists cannot be `??`. Git ignore matches for indexed paths are queried separately, matching the snapshot exclusion policy. The existing global budgets still decide which files and lines are available; if capture did not enumerate missing paths, their groups are unknown. Non-Git and failed classification have explicit combined-view notices.
+
 ### Text-only omission clarification (2026-10-28)
 
 Binary and invalid UTF-8 content, detected only after the existing bounded and identity-validated read, remain explicit `binary-or-encoding` omissions but no longer add a capture issue. Completeness describes eligible text, not binary review. This prevents unchanged image assets from blocking opt-in auto-open. Unknown endpoints in text/binary transitions still produce partial deltas; read, identity, cancellation and limit failures remain issues.

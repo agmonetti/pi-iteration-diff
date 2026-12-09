@@ -1,5 +1,13 @@
 # PROGRESS.md — Project Living Log
 
+### 2026-12-09 — Separate untracked files (Issue #5, FR-28)
+
+- Added the per-user `/diff-settings` toggle (Off by default; version-1 preferences still load). Last iteration, Current, and History share the same presentation path. Tracked files come first; nonempty section headers show file counts and are skipped by navigation, selection, and mouse actions. `C` copies the section headings; `c` and feedback keep their existing formats.
+- Classification uses bounded, read-only Git commands at review time, without recapturing on toggle. Staged additions are tracked; prior untracked edits and new untracked files share the same section. Non-Git or failed classification keeps the combined list with a notice. Both sections share the existing limits, with section-specific warnings for known omissions and a warning when missing paths cannot be attributed.
+- Test adjustments: the ignored-folder fixture now creates its directory before writing. The file-cap probe now checks that omitted **contents** are not read (only paths are retained for grouping). A boundary test found Shift+Down stopped at a secondary path row; grouped range navigation now skips that row and the section marker.
+- `npm run check`: **PASS** on Arch Linux, Node v26.13.1 — clean typecheck, 233 tests passed. Fixture tests cover ignored/excluded files, Git index/status integrity, current/history/iteration classification, toggle/reload/tree restore, wrapping, navigation, and clipboard payloads.
+- **NOT RUN:** manual Pi/Herdr and native macOS/Windows CI. Validate the toggle in live Pi/Herdr and run the portability matrix before claiming compatibility for this change. Issues #6 and #7 were not changed.
+
 ### 2026-11-27 — External `$EDITOR` opener (`o`), `Current (HEAD)` fallback setting, in-panel search (`/`, `n`/`N`), and shortcut cheatsheet (`H`/`F1`)
 
 **Changed**

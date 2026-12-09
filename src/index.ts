@@ -4,11 +4,11 @@ import { mountDock, type DockHandle } from "./ui/layout-adapter.js";
 import { DiffPanel, type Actions, type Role } from "./ui/diff-panel.js";
 import { createClipboardWriter } from "./ui/clipboard.js";
 import { openInExternalEditor, type EditorTui } from "./ui/editor-opener.js";
-import { createCurrentGitView, createHistoryWindowView, createIterationView } from "./diffs/iteration-diff.js";
+import { createCurrentGitView, createHistoryWindowView, createIterationView, separateUntrackedFiles, type IterationView } from "./diffs/iteration-diff.js";
 import { registerCaptureLifecycle } from "./lifecycle/pi-lifecycle.js";
 import { captureWorkspacePaths, workspaceRoot } from "./snapshots/capture.js";
-import { captureCurrentGitDiff, getGitFileStatuses } from "./snapshots/git-ops.js";
-import { DEFAULT_SETTINGS, SETTINGS_ENTRY, restoreSettings, showDiffSettings } from "./ui/diff-settings.js";
+import { captureCurrentGitDiff, classifyDiffPaths, getGitFileStatuses } from "./snapshots/git-ops.js";
+import { DEFAULT_SETTINGS, SETTINGS_ENTRY, SETTINGS_VERSION, restoreSettings, showDiffSettings } from "./ui/diff-settings.js";
 import { loadDockWidth, saveDockWidth, type SavedDockWidth } from "./ui/dock-width-store.js";
 
 /** Silent capture; the native conversation/editor are never replaced. */
@@ -29,7 +29,7 @@ export default function iterationDiff(pi: ExtensionAPI): void {
     return id ? JSON.stringify(id) : undefined;
   };
   const persist = (ctx = owner): void => {
-    try { pi.appendEntry(SETTINGS_ENTRY, { version: 1, ...settings }); }
+    try { pi.appendEntry(SETTINGS_ENTRY, { version: SETTINGS_VERSION, ...settings }); }
     catch { ctx?.ui.notify("Diff settings could not be saved; changes apply only in memory", "warning"); }
   };
   const saveWidth = (
@@ -40,6 +40,7 @@ export default function iterationDiff(pi: ExtensionAPI): void {
     sideBySide = savedWidth?.sideBySide,
     collapseHunks = savedWidth?.collapseHunks,
     fallbackToCurrent = savedWidth?.fallbackToCurrent,
+    separateUntracked = savedWidth?.separateUntracked,
   ): void => {
     const value = { dockWidth: settings.rememberWidth ? settings.dockWidth : (savedWidth?.dockWidth ?? settings.dockWidth),
       rememberWidth: settings.rememberWidth,
@@ -48,11 +49,13 @@ export default function iterationDiff(pi: ExtensionAPI): void {
       ...(wrapLines !== undefined ? { wrapLines } : {}),
       ...(sideBySide !== undefined ? { sideBySide } : {}),
       ...(collapseHunks !== undefined ? { collapseHunks } : {}),
-      ...(fallbackToCurrent !== undefined ? { fallbackToCurrent } : {}) };
+      ...(fallbackToCurrent !== undefined ? { fallbackToCurrent } : {}),
+      ...(separateUntracked !== undefined ? { separateUntracked } : {}) };
     if (savedWidth?.dockWidth === value.dockWidth && savedWidth.rememberWidth === value.rememberWidth &&
         savedWidth.autoOpen === value.autoOpen && savedWidth.maximized === value.maximized &&
         savedWidth.wrapLines === value.wrapLines && savedWidth.sideBySide === value.sideBySide &&
-        savedWidth.collapseHunks === value.collapseHunks && savedWidth.fallbackToCurrent === value.fallbackToCurrent) return;
+        savedWidth.collapseHunks === value.collapseHunks && savedWidth.fallbackToCurrent === value.fallbackToCurrent &&
+        savedWidth.separateUntracked === value.separateUntracked) return;
     try { saveDockWidth(value); savedWidth = value; }
     catch { ctx?.ui.notify("Local diff preferences could not be saved; changes apply only in memory", "warning"); }
   };
@@ -69,7 +72,46 @@ export default function iterationDiff(pi: ExtensionAPI): void {
   let source: DiffSource = { kind: "last" };
   let sourceGeneration = 0;
   let generation = 0;
+  let baseView: IterationView | undefined;
+  let grouping: AbortController | undefined;
+  const clearGrouping = (): void => {
+    grouping?.abort();
+    grouping = undefined;
+    baseView = undefined;
+  };
+  const present = (ctx: ExtensionContext, view: IterationView, presentationOnly = false): void => {
+    grouping?.abort();
+    const target = panel;
+    baseView = view;
+    if (!target) return;
+    if (!settings.separateUntracked) {
+      target.setView(view, presentationOnly);
+      return;
+    }
+    if (!presentationOnly) {
+      target.setView({ ...view, key: `${view.key}:grouping`, files: [], notices: ["Checking Git status for file grouping…"] });
+    }
+    const request = grouping = new AbortController();
+    const root = capture.scope?.root;
+    const apply = (result: IterationView): void => {
+      if (!request.signal.aborted && panel === target && grouping === request) target.setView(result, presentationOnly);
+    };
+    const withNotice = (notice: string): IterationView => ({ ...view, notices: [notice, ...view.notices] });
+    void (async () => {
+      try {
+        const signal = AbortSignal.any([request.signal, AbortSignal.timeout(5_000)]);
+        const paths = [...view.files.flatMap(file => file.previousPath ? [file.path, file.previousPath] : [file.path]),
+          ...(view.omittedFilePaths ?? [])];
+        const statuses = await classifyDiffPaths(root ?? await workspaceRoot(ctx.cwd, signal), paths, signal);
+        apply(statuses ? separateUntrackedFiles(view, statuses)
+          : withNotice("Separate untracked files requires a Git repository."));
+      } catch {
+        apply(withNotice("Could not classify files; showing the combined list."));
+      }
+    })();
+  };
   const close = (): void => {
+    clearGrouping();
     generation++;
     sourceGeneration++;
     source = { kind: "last" };
@@ -89,27 +131,28 @@ export default function iterationDiff(pi: ExtensionAPI): void {
     if (!settings.rememberWidth) settings = { ...settings, dockWidth: DEFAULT_SETTINGS.dockWidth };
   };
   const refresh = (): void => {
-    if (!panel || shownState === capture.state) return;
+    if (!panel || !owner || shownState === capture.state) return;
     shownState = capture.state;
     source = { kind: "last" };
     sourceGeneration++;
-    panel.setView(createIterationView(shownState));
+    present(owner, createIterationView(shownState));
   };
   const applySource = (ctx: ExtensionContext, next: DiffSource): void => {
     if (!panel) return;
     const targetPanel = panel;
+    grouping?.abort();
     source = next;
     const req = ++sourceGeneration;
     if (next.kind === "last") {
       shownState = capture.state;
-      targetPanel.setView(createIterationView(shownState));
+      present(ctx, createIterationView(shownState));
       return;
     }
     if (next.kind === "history") {
       const history = capture.history;
       const win = history[next.index];
       if (!win) { applySource(ctx, { kind: "last" }); return; }
-      targetPanel.setView(createHistoryWindowView(win, next.index, history.length));
+      present(ctx, createHistoryWindowView(win, next.index, history.length));
       return;
     }
     void (async () => {
@@ -117,7 +160,7 @@ export default function iterationDiff(pi: ExtensionAPI): void {
         const root = capture.scope?.root ?? await workspaceRoot(ctx.cwd);
         const result = await captureCurrentGitDiff(root, (r, paths, sig) => captureWorkspacePaths(r, paths, {}, sig));
         if (req !== sourceGeneration || panel !== targetPanel) return;
-        targetPanel.setView(createCurrentGitView(root, result));
+        present(ctx, createCurrentGitView(root, result));
       } catch {
         if (req !== sourceGeneration || panel !== targetPanel) return;
         ctx.ui.notify("Could not load Current Git diff", "warning");
@@ -245,6 +288,7 @@ export default function iterationDiff(pi: ExtensionAPI): void {
     } finally {
       modalOpen = false;
       if (panel === modalPanel) {
+        clearGrouping();
         panel = undefined;
         shownState = undefined;
       }
@@ -344,22 +388,25 @@ export default function iterationDiff(pi: ExtensionAPI): void {
       const previous = { dockWidth: settings.dockWidth, rememberWidth: settings.rememberWidth,
         autoOpen: settings.autoOpen, maximized: settings.maximized, wrapLines: settings.wrapLines,
         sideBySide: settings.sideBySide, collapseHunks: settings.collapseHunks,
-        fallbackToCurrent: settings.fallbackToCurrent };
+        fallbackToCurrent: settings.fallbackToCurrent, separateUntracked: settings.separateUntracked };
       await showDiffSettings(ctx, settings, next => {
         if (version !== settingsGeneration) return;
         if (!previous.rememberWidth && next.rememberWidth &&
             next.dockWidth === DEFAULT_SETTINGS.dockWidth && savedWidth) {
           next = { ...next, dockWidth: savedWidth.dockWidth };
         }
+        const groupingChanged = settings.separateUntracked !== next.separateUntracked;
         settings = next;
         panel?.setPreferences(settings);
+        if (groupingChanged && baseView) present(ctx, baseView, true);
         dock?.setDockRatio(settings.dockWidth / 100);
         dock?.setMaximized(settings.maximized);
         persist(ctx);
         if (next.autoOpen !== previous.autoOpen || next.maximized !== previous.maximized ||
             next.wrapLines !== previous.wrapLines || next.sideBySide !== previous.sideBySide ||
-            next.collapseHunks !== previous.collapseHunks || next.fallbackToCurrent !== previous.fallbackToCurrent) {
-          saveWidth(ctx, next.autoOpen, next.maximized, next.wrapLines, next.sideBySide, next.collapseHunks, next.fallbackToCurrent);
+            next.collapseHunks !== previous.collapseHunks || next.fallbackToCurrent !== previous.fallbackToCurrent ||
+            next.separateUntracked !== previous.separateUntracked) {
+          saveWidth(ctx, next.autoOpen, next.maximized, next.wrapLines, next.sideBySide, next.collapseHunks, next.fallbackToCurrent, next.separateUntracked);
         }
       });
       if (version === settingsGeneration) {
@@ -377,8 +424,9 @@ export default function iterationDiff(pi: ExtensionAPI): void {
             settings.sideBySide !== previous.sideBySide ||
             settings.collapseHunks !== previous.collapseHunks ||
             settings.fallbackToCurrent !== previous.fallbackToCurrent ||
+            settings.separateUntracked !== previous.separateUntracked ||
             (settings.autoOpen && savedWidth?.autoOpen === undefined)) {
-          saveWidth(ctx, settings.autoOpen, settings.maximized, settings.wrapLines, settings.sideBySide, settings.collapseHunks, settings.fallbackToCurrent);
+          saveWidth(ctx, settings.autoOpen, settings.maximized, settings.wrapLines, settings.sideBySide, settings.collapseHunks, settings.fallbackToCurrent, settings.separateUntracked);
         }
         if (!settings.rememberWidth && !dock) settings = { ...settings, dockWidth: DEFAULT_SETTINGS.dockWidth };
       }
@@ -398,6 +446,7 @@ export default function iterationDiff(pi: ExtensionAPI): void {
         sideBySide: loaded.value.sideBySide ?? settings.sideBySide,
         collapseHunks: loaded.value.collapseHunks ?? settings.collapseHunks,
         fallbackToCurrent: loaded.value.fallbackToCurrent ?? settings.fallbackToCurrent,
+        separateUntracked: loaded.value.separateUntracked ?? settings.separateUntracked,
         dockWidth: loaded.value.rememberWidth ? loaded.value.dockWidth : DEFAULT_SETTINGS.dockWidth };
     } else {
       savedWidth = undefined;

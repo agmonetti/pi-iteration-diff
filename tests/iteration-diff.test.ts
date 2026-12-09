@@ -197,12 +197,13 @@ test("unavailable and capturing states do not leak stale files; identity covers 
   }
 });
 
-test("file enumeration is capped without accessing omitted changes", () => {
+test("file enumeration is capped and retains only paths of omitted changes", () => {
   const changes: FileDelta[] = Array.from({ length: iterationDiffLimits.files }, (_, i) => ({ path: `file-${i}`, kind: "created", after: Buffer.from("new\n") }));
-  changes.push({ get path(): string { throw new Error("must remain beyond cap"); }, kind: "created", after: Buffer.from("unused") });
+  changes.push({ path: "omitted.txt", kind: "created", get after(): Buffer { throw new Error("must not access content beyond cap"); } });
   const window = captured(undefined, undefined, { delta: { status: "complete", changes, issues: [] } });
   const view = createIterationView({ state: "individual", window });
   assert.equal(view.files.length, iterationDiffLimits.files);
+  assert.deepEqual(view.omittedFilePaths, ["omitted.txt"]);
   assert.match(view.notices.join(" "), new RegExp(`${iterationDiffLimits.files} de ${iterationDiffLimits.files + 1}`));
 });
 

@@ -2,7 +2,7 @@ import {
   matchesKey, ScrollView, sliceByColumn, stripTerminalSequences, truncateToWidth, visibleWidth, VStack,
   type Component, type Focusable, type TuiMouseEvent, type TuiMouseEventResult,
 } from "@earendil-works/pi-tui";
-import type { DiffFile, DiffRow, IterationView } from "../diffs/iteration-diff.js";
+import { diffSectionTitle, type DiffFile, type DiffRow, type IterationView } from "../diffs/iteration-diff.js";
 import { ReviewQueue, type FeedbackIntent } from "../review/feedback.js";
 import type { GitFileStatus } from "../snapshots/git-ops.js";
 
@@ -152,6 +152,7 @@ export type Actions = {
 };
 
 export type Entry =
+  | { kind: "section"; text: string }
   | { kind: "file_header"; file: DiffFile }
   | { kind: "file_path"; file: DiffFile }
   | { kind: "hunk"; file: DiffFile; row: DiffRow; hunkIndex: number }
@@ -430,9 +431,9 @@ export class DiffPanel extends VStack implements Component, Focusable {
     this.actions.render();
   }
 
-  setView(view: IterationView): void {
+  setView(view: IterationView, presentationOnly = false): void {
     const reset = this.view.key !== view.key;
-    if (view !== this.view && !reset) this.clearSelection(); // Same key with changed content cannot certify old row identity.
+    if (view !== this.view && !reset && !presentationOnly) this.clearSelection();
     this.view = view;
     if (reset) {
       this.expanded.clear();
@@ -456,9 +457,10 @@ export class DiffPanel extends VStack implements Component, Focusable {
       this.pressed = false;
       this.resizingSeparator = false;
     }
-    this.rebuild();
+    this.rebuild(presentationOnly && !reset);
     if (reset && view.files.length) this.cursor = this.fileHeaderIndex(0);
     this.normalizeCursor();
+    if (presentationOnly || view.sections?.length) this.reveal();
     if (this.showGitStatus) this.refreshGitStatus();
     this.actions.render();
   }
@@ -600,7 +602,7 @@ export class DiffPanel extends VStack implements Component, Focusable {
     this.actions.render();
   }
 
-  private rebuild(): void {
+  private rebuild(preservePosition = false): void {
     const identity = (entry: Entry | undefined): string | undefined => {
       if (!entry) return undefined;
       if (entry.kind === "row") return `${entry.file.path}\0row\0${entry.rowIndex}`;
@@ -611,6 +613,8 @@ export class DiffPanel extends VStack implements Component, Focusable {
     };
     const anchor = identity(this.diffEntries[this.selectionAnchor ?? -1]);
     const focus = identity(this.diffEntries[this.selectionFocus ?? -1]);
+    const active = preservePosition ? identity(this.diffEntries[this.cursor]) : undefined;
+    const selected = preservePosition && this.hasSelection() ? this.getSelectedEntries().map(identity).filter(Boolean) : undefined;
     const entries: Entry[] = [];
     this.codeWidths.clear();
     this.numberWidths.clear();
@@ -636,13 +640,23 @@ export class DiffPanel extends VStack implements Component, Focusable {
       entries.push({ kind: "notice", text: "Additional notices omitted due to view limit." });
     }
     let remaining = MAX_CONTENT_ROWS;
-    for (const file of this.view.files.slice(0, MAX_FILES)) {
+    let sectionLabel = "";
+    const sectionStarts = new Map(this.view.sections?.map(section => [section.start, section]));
+    for (const [index, file] of this.view.files.slice(0, MAX_FILES).entries()) {
+      const section = sectionStarts.get(index);
+      if (section) {
+        entries.push({ kind: "section", text: diffSectionTitle(section) });
+        sectionLabel = `${section.label}: `;
+      }
       entries.push({ kind: "file_header", file });
       entries.push({ kind: "file_path", file });
-      if (!this.expanded.has(file.path)) continue;
-      if (file.notice) entries.push({ kind: "notice", text: localizeNotice(file.notice), file });
+      const expanded = this.expanded.has(file.path);
+      if (file.notice && (expanded || sectionLabel)) {
+        entries.push({ kind: "notice", text: `${sectionLabel}${localizeNotice(file.notice)}`, file });
+      }
+      if (!expanded) continue;
       if (remaining === 0) {
-        entries.push({ kind: "notice", text: `Content omitted: global limit of ${MAX_CONTENT_ROWS} rows. Collapse other files.` });
+        entries.push({ kind: "notice", text: `${sectionLabel}Content omitted: global limit of ${MAX_CONTENT_ROWS} rows. Collapse other files.` });
         continue;
       }
       const rows = file.getRows();
@@ -712,20 +726,32 @@ export class DiffPanel extends VStack implements Component, Focusable {
       flushHunk();
       remaining -= count;
       if (count < rows.length) {
-        entries.push({ kind: "notice", text: `Diff truncated: ${count}/${rows.length} rows (maximum ${MAX_FILE_ROWS}/file and ${MAX_CONTENT_ROWS} total).` });
+        entries.push({ kind: "notice", text: `${sectionLabel}Diff truncated: ${count}/${rows.length} rows (maximum ${MAX_FILE_ROWS}/file and ${MAX_CONTENT_ROWS} total).` });
       }
     }
     if (this.view.files.length > MAX_FILES) {
       entries.push({ kind: "notice", text: `List truncated: ${MAX_FILES}/${this.view.files.length} files.` });
+      for (const section of this.view.sections ?? []) {
+        const omitted = Math.min(section.count, section.start + section.count - MAX_FILES);
+        if (omitted > 0) entries.push({ kind: "notice", text: `${section.label}: ${omitted} files omitted by the shared list limit.` });
+      }
     }
     if (entries.length === 0) {
       entries.push({ kind: "notice", text: "No changes observed in this iteration." });
     }
     this.diffEntries = entries;
+    if (active) {
+      const index = entries.findIndex(entry => identity(entry) === active);
+      if (index >= 0) this.cursor = index;
+    }
     if (this.hasSelection()) {
       this.selectionAnchor = anchor ? entries.findIndex(entry => identity(entry) === anchor) : -1;
       this.selectionFocus = focus ? entries.findIndex(entry => identity(entry) === focus) : -1;
       if (this.selectionAnchor < 0 || this.selectionFocus < 0) this.clearSelection();
+      else if (selected) {
+        const remapped = this.getSelectedEntries().map(identity).filter(Boolean);
+        if (selected.length !== remapped.length || selected.some((id, i) => id !== remapped[i])) this.clearSelection();
+      }
     }
     this.normalizeCursor();
     this.recomputeSearchMatches(false);
@@ -748,7 +774,7 @@ export class DiffPanel extends VStack implements Component, Focusable {
 
   private entrySearchText(entry: Entry): string {
     if (entry.kind === "file_header") return `${entry.file.path} ${entry.file.previousPath ?? ""}`;
-    if (entry.kind === "file_path") return "";
+    if (entry.kind === "file_path" || entry.kind === "section") return "";
     if (entry.kind === "hunk" || entry.kind === "row") return entry.row.text;
     if (entry.kind === "sbs_row") return `${entry.left?.text ?? ""} ${entry.right?.text ?? ""}`;
     return entry.text;
@@ -922,7 +948,7 @@ export class DiffPanel extends VStack implements Component, Focusable {
   }
 
   isIndexSelected(index: number): boolean {
-    if (this.selectionAnchor === null || this.selectionFocus === null) return false;
+    if (this.selectionAnchor === null || this.selectionFocus === null || this.diffEntries[index]?.kind === "section") return false;
     const start = Math.min(this.selectionAnchor, this.selectionFocus);
     const end = Math.max(this.selectionAnchor, this.selectionFocus);
     return index >= start && index <= end;
@@ -935,7 +961,7 @@ export class DiffPanel extends VStack implements Component, Focusable {
     }
     const start = Math.min(this.selectionAnchor!, this.selectionFocus!);
     const end = Math.max(this.selectionAnchor!, this.selectionFocus!);
-    return this.diffEntries.slice(start, end + 1);
+    return this.diffEntries.slice(start, end + 1).filter(entry => entry.kind !== "section");
   }
 
   private selectHunkAt(index: number): void {
@@ -1004,7 +1030,7 @@ export class DiffPanel extends VStack implements Component, Focusable {
    */
   formatWholeDiff(): string | undefined {
     const entries = this.wholeDiffEntries();
-    return entries ? this.formatEntries(entries) : undefined;
+    return entries ? this.formatEntries(entries, true) : undefined;
   }
 
   /** Undefined when the whole diff exceeds the clipboard export bound. */
@@ -1036,7 +1062,7 @@ export class DiffPanel extends VStack implements Component, Focusable {
    * encountered hunk header in place, and `+`/`-`/` ` code rows. No styles or
    * line numbers are introduced, so `a` and `c` carry the same payload shape.
    */
-  private formatEntries(entries: readonly Entry[]): string | undefined {
+  private formatEntries(entries: readonly Entry[], whole = false): string | undefined {
     interface Group { file: DiffFile; lines: string[]; rows: DiffRow[] }
     const groups = new Map<string, Group>();
     for (const entry of entries) {
@@ -1069,7 +1095,7 @@ export class DiffPanel extends VStack implements Component, Focusable {
       }
     }
 
-    const blocks: string[] = [];
+    const blocks = new Map<DiffFile, string>();
     for (const { file, lines, rows } of groups.values()) {
       if (!lines.length) continue;
       const oldNums = rows.map(r => r.oldLine).filter((n): n is number => n !== undefined);
@@ -1087,9 +1113,13 @@ export class DiffPanel extends VStack implements Component, Focusable {
       }
       const rangeStr = parts.length > 0 ? ` | ${parts.join(" | ")}` : "";
       const pathHeader = file.previousPath ? `${file.path} (renamed from ${file.previousPath})` : file.path;
-      blocks.push(`[${pathHeader} | diff${rangeStr}]\n${lines.join("\n")}`);
+      blocks.set(file, `[${pathHeader} | diff${rangeStr}]\n${lines.join("\n")}`);
     }
-    return blocks.length > 0 ? blocks.join("\n\n") : undefined;
+    if (!blocks.size) return undefined;
+    if (!whole || !this.view.sections?.length) return [...blocks.values()].join("\n\n");
+    return this.view.sections.flatMap(section => [diffSectionTitle(section),
+      ...this.view.files.slice(section.start, section.start + section.count).flatMap(file => blocks.get(file) ?? [])])
+      .join("\n\n");
   }
 
   private stageSelection(intent: FeedbackIntent, comment?: string): void {
@@ -1176,7 +1206,7 @@ export class DiffPanel extends VStack implements Component, Focusable {
   }
 
   private copyEntries(entries: readonly Entry[], whole: boolean): void {
-    const text = this.formatEntries(entries);
+    const text = this.formatEntries(entries, whole);
     if (!text) {
       let message = "Select a diff line or range first";
       if (whole) message = "No diff content to copy";
@@ -1592,6 +1622,10 @@ export class DiffPanel extends VStack implements Component, Focusable {
       return truncateToWidth(`${prefix}${content}`, Math.max(0, width), "…");
     }
 
+    if (entry.kind === "section") {
+      return truncateToWidth(`${border}  ${this.actions.style("accent", entry.text)}`, width, "…");
+    }
+
     // 3. Notice
     if (entry.kind === "notice") {
       const content = this.actions.style("muted", safeText(entry.text));
@@ -1805,9 +1839,13 @@ export class DiffPanel extends VStack implements Component, Focusable {
     return file ? this.diffEntries.findIndex(entry => entry.kind === "file_header" && entry.file.path === file.path) : -1;
   }
 
-  private normalizeCursor(): void {
+  private normalizeCursor(direction = 1): void {
     this.cursor = Math.max(0, Math.min(this.cursor, this.diffEntries.length - 1));
     if (!this.diffEntries[this.cursor]) this.cursor = 0;
+    if (this.diffEntries[this.cursor]?.kind === "section") {
+      const adjacent = this.cursor + direction;
+      this.cursor = adjacent >= 0 && this.diffEntries[adjacent] ? adjacent : this.cursor - direction;
+    }
     const entry = this.diffEntries[this.cursor];
     if (entry?.kind === "file_path") {
       const header = this.fileHeaderIndex(this.view.files.findIndex(file => file.path === entry.file.path));
@@ -1817,9 +1855,14 @@ export class DiffPanel extends VStack implements Component, Focusable {
 
   private moveCursor(direction: number, skipPaths = true): void {
     let next = this.cursor + direction;
-    while (skipPaths && next >= 0 && next < this.diffEntries.length && this.diffEntries[next]?.kind === "file_path") next += direction;
+    const skipFilePaths = skipPaths || (this.view.sections?.length ?? 0) > 0;
+    while (next >= 0 && next < this.diffEntries.length) {
+      const kind = this.diffEntries[next]?.kind;
+      if (kind !== "section" && !(skipFilePaths && kind === "file_path")) break;
+      next += direction;
+    }
     this.cursor = Math.max(0, Math.min(this.diffEntries.length - 1, next));
-    this.normalizeCursor();
+    this.normalizeCursor(direction);
   }
 
   private jump(direction: number, kind: "file" | "hunk"): void {
@@ -1987,6 +2030,7 @@ export class DiffPanel extends VStack implements Component, Focusable {
     else return;
 
     this.cursor = Math.max(0, Math.min(this.diffEntries.length - 1, this.cursor));
+    if (this.diffEntries[this.cursor]?.kind === "section") this.normalizeCursor(matchesKey(data, "pageUp") ? -1 : 1);
     this.reveal();
     this.actions.render();
   }
@@ -1997,6 +2041,7 @@ export class DiffPanel extends VStack implements Component, Focusable {
     const step = Math.trunc(lines);
     const from = this.cursor;
     this.cursor = Math.max(0, Math.min(this.diffEntries.length - 1, from + step));
+    if (this.diffEntries[this.cursor]?.kind === "section") this.normalizeCursor(Math.sign(step) || 1);
     this.body.scrollBy(from === this.cursor ? step : this.displayDelta(from, this.cursor));
     this.reveal();
     this.actions.render();
@@ -2065,6 +2110,10 @@ export class DiffPanel extends VStack implements Component, Focusable {
       const displayRow = Math.max(0, Math.min(this.rowTotal() - 1, this.body.scrollTop + event.y - 3));
       const mapped = this.entryAtRow(displayRow);
       const targetIndex = Math.max(0, Math.min(this.diffEntries.length - 1, mapped < 0 ? displayRow : mapped));
+      if (this.diffEntries[targetIndex]?.kind === "section") {
+        this.pressed = false;
+        return { ...result, focus: event.type !== "drag", render: false };
+      }
       if (event.type === "press") {
         this.pressed = true;
         this.cursor = targetIndex;

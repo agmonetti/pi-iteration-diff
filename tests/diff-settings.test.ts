@@ -8,6 +8,7 @@ import {
   parseSettings,
   restoreSettings,
   SETTINGS_ENTRY,
+  SETTINGS_VERSION,
   showDiffSettings,
   type DiffSettings,
 } from "../src/ui/diff-settings.js";
@@ -15,7 +16,11 @@ import { ResizableDockRoot } from "../src/ui/layout-adapter.js";
 test("settings payload validates consent, finite widths, enums and version; branch restore fails closed", () => {
   const data = { version: 1, ...DEFAULT_SETTINGS };
   assert.deepEqual(parseSettings(data), DEFAULT_SETTINGS);
-  for (const patch of [{ version: 2 }, { dockWidth: NaN }, { dockWidth: Infinity }, { dockWidth: 29 },
+  assert.equal(parseSettings({ ...data, separateUntracked: true })?.separateUntracked, false);
+  assert.equal(parseSettings({ ...data, version: SETTINGS_VERSION, separateUntracked: true })?.separateUntracked, true);
+  assert.equal(parseSettings({ ...data, version: SETTINGS_VERSION, separateUntracked: "On" }), undefined);
+  assert.equal(parseSettings({ ...data, version: SETTINGS_VERSION, separateUntracked: undefined }), undefined);
+  for (const patch of [{ version: SETTINGS_VERSION + 1 }, { dockWidth: NaN }, { dockWidth: Infinity }, { dockWidth: 29 },
     { dockWidth: 61 }, { autoOpen: "On" }, { lineNumbers: null }, { filePaths: "unknown" }, { filePaths: ["Full"] }]) {
     assert.equal(parseSettings({ ...data, ...patch }), undefined);
   }
@@ -23,6 +28,9 @@ test("settings payload validates consent, finite widths, enums and version; bran
   assert.equal(restoreSettings([entry({ ...data, autoOpen: true })]).autoOpen, true);
   assert.equal(restoreSettings([entry({ ...data, autoOpen: true }), entry({ version: 2 })]).autoOpen, false);
   assert.deepEqual(restoreSettings([]), DEFAULT_SETTINGS);
+  const enabled = { ...data, version: SETTINGS_VERSION, separateUntracked: true };
+  assert.equal(restoreSettings([entry(enabled)]).separateUntracked, true);
+  assert.equal(restoreSettings([entry(enabled), entry({ ...enabled, version: SETTINGS_VERSION + 1 })]).separateUntracked, false);
 });
 
 test("dock ratios are instance-scoped and clamp to 30–60%, retaining native minimum widths", () => {
@@ -159,6 +167,13 @@ test("DiffSettingsComponent: boolean toggles and filePaths cycling without break
   comp.handleInput("\x1b[B");
   comp.handleInput("\r");
   assert.equal(comp.currentSettings.autoOpen, true);
+
+  for (let i = 0; i < 6; i++) comp.handleInput("\x1b[B");
+  assert.match(comp.render(80).join("\n"), /Separate untracked files\s+Off/);
+  comp.handleInput("\r");
+  assert.equal(changed?.separateUntracked, true);
+  comp.handleInput("\x1b[D");
+  assert.equal(changed?.separateUntracked, false);
 });
 
 test("DiffSettingsComponent: mouse click selects items and toggles / edits", () => {

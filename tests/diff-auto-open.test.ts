@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { initTheme, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Container, ScrollView, TuiAltScreen, VStack, stripTerminalSequences,
   type Component, type Terminal, type TuiMouseEvent } from "@earendil-works/pi-tui";
@@ -25,7 +26,7 @@ class TestTerminal implements Terminal {
 
 type Handler = (event: never, ctx: ExtensionContext) => unknown;
 type Command = { handler: (args: string, ctx: ExtensionContext) => Promise<void> };
-async function fixture(autoOpen: boolean, agentDir?: string) {
+async function fixture(autoOpen: boolean, agentDir?: string, nonGit = false) {
   const dir = agentDir ?? await mkdtemp(join(tmpdir(), "diff-width-agent-"));
   const oldAgentDir = process.env.PI_CODING_AGENT_DIR;
   process.env.PI_CODING_AGENT_DIR = dir;
@@ -59,7 +60,9 @@ async function fixture(autoOpen: boolean, agentDir?: string) {
   let writes = 0;
   let settingsKeys: string[] = [];
   const theme = { fg: (_r: string, text: string) => text, bg: (_r: string, text: string) => text, bold: (text: string) => text };
-  const ctx = { cwd: w.root, mode: "tui", isIdle: () => true,
+  const cwd = nonGit ? join(dir, "non-git") : w.root;
+  if (nonGit) await mkdir(cwd);
+  const ctx = { cwd, mode: "tui", isIdle: () => true,
     sessionManager: { getSessionId: () => "test-session", getBranch: () => entries },
     ui: { theme,
       async custom(factory: (tui: TuiAltScreen, theme: unknown, keys: unknown, done: () => void) => Component) {
@@ -82,7 +85,7 @@ async function fixture(autoOpen: boolean, agentDir?: string) {
   iterationDiff(pi);
   await dispatch("session_start");
   let sequence = 0;
-  return { ctx, tui, editor, commands, shortcuts, handlers, dispatch,
+  return { ctx, tui, editor, commands, shortcuts, handlers, dispatch, w,
     opens: () => opens, writes: () => writes, draft: () => draft,
     widgetOpen: () => widget !== undefined,
     entries: () => entries,
@@ -93,7 +96,7 @@ async function fixture(autoOpen: boolean, agentDir?: string) {
       await dispatch("before_agent_start", { messageType: "user", prompt: "request" });
       await dispatch("message_start", { message: { role: "user", content: "request" } });
       if (grouped) await dispatch("input", { text: "queued", source: "interactive", streamingBehavior: "followUp" });
-      if (write) await writeFile(join(w.root, "change.txt"), String(++sequence));
+      if (write) await writeFile(join(cwd, "change.txt"), String(++sequence));
     },
     async finish(aborted = false) { await dispatch("agent_settled", { aborted }); },
     setBranch(autoOpen: boolean) { entries = [{ type: "custom", customType: SETTINGS_ENTRY,
@@ -129,6 +132,76 @@ test("manual /diff focuses for keyboard navigation, closes to editor; F6 opens o
     f.tui.getFocusedComponent()?.handleInput?.("\x1b");
     assert.equal(f.tui.getFocusedComponent(), f.editor, "Esc returns to editor");
     assert.equal(f.writes(), 0); assert.equal(f.draft(), "existing draft");
+  } finally { await f.close(); }
+});
+
+async function waitForPanel(panel: Component, pattern: RegExp): Promise<void> {
+  const until = Date.now() + 4_000;
+  let rendered: string;
+  do {
+    rendered = stripTerminalSequences(panel.render(90).join("\n"));
+    if (pattern.test(rendered)) return;
+    await delay(20);
+  } while (Date.now() < until);
+  assert.match(rendered, pattern);
+}
+
+test("grouping toggles on the same open Current view and restores on tree changes and reload", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "diff-grouping-agent-"));
+  try {
+    const f = await fixture(false, dir);
+    try {
+      await f.w.write("z-tracked.txt", "before\n");
+      await f.w.git("add", "--", "z-tracked.txt");
+      await f.w.git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "init");
+      await f.begin();
+      await f.w.write("z-tracked.txt", "after\n");
+      await f.finish();
+      const indexPath = join(f.w.root, ".git/index");
+      const indexBefore = await readFile(indexPath);
+      await f.shortcuts.get("f6")!(f.ctx);
+      const panel = f.tui.getFocusedComponent()!;
+      panel.handleInput?.("s");
+      await waitForPanel(panel, /Current \(HEAD\)/);
+      const before = panel.render(90);
+      await f.settings(["\x1b[A", "\r"]);
+      await waitForPanel(panel, /Current \(HEAD\)[\s\S]*Tracked \(1 file\)[\s\S]*Untracked \(1 file\)/);
+      assert.equal(f.tui.getFocusedComponent(), panel);
+      assert.equal(f.opens(), 1);
+      assert.equal(f.writes(), 0);
+      assert.equal(f.draft(), "existing draft");
+      await f.settings(["\x1b[A", "\r"]);
+      assert.deepEqual(panel.render(90), before);
+      // Only the latest toggle is allowed to update the panel.
+      await f.settings(["\x1b[A", "\r"]);
+      await f.settings(["\x1b[A", "\r"]);
+      await f.settings(["\x1b[A", "\r"]);
+      f.setBranch(false);
+      await f.dispatch("session_tree");
+      await f.shortcuts.get("f6")!(f.ctx);
+      const reopened = f.tui.getFocusedComponent()!;
+      reopened.handleInput?.("s");
+      await waitForPanel(reopened, /Current \(HEAD\)[\s\S]*── Untracked/);
+      assert.deepEqual(await readFile(indexPath), indexBefore);
+    } finally { await f.close(); }
+    const reloaded = await fixture(false, dir);
+    try {
+      await reloaded.begin(); await reloaded.finish();
+      await reloaded.shortcuts.get("f6")!(reloaded.ctx);
+      await waitForPanel(reloaded.tui.getFocusedComponent()!, /── Untracked \(1 file\)/);
+    } finally { await reloaded.close(); }
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
+test("grouping is inert with a notice in non-Git workspaces", async () => {
+  const f = await fixture(false, undefined, true);
+  try {
+    await f.settings(["\x1b[A", "\r"]);
+    await f.begin(); await f.finish();
+    await f.shortcuts.get("f6")!(f.ctx);
+    const panel = f.tui.getFocusedComponent()!;
+    await waitForPanel(panel, /Separate untracked files requires a Git repository\.[\s\S]*change\.txt/);
+    assert.doesNotMatch(panel.render(90).join("\n"), /── (Tracked|Untracked) \(/);
   } finally { await f.close(); }
 });
 

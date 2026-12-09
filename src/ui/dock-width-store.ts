@@ -12,6 +12,7 @@ export interface SavedDockWidth {
   sideBySide?: boolean;
   collapseHunks?: boolean;
   fallbackToCurrent?: boolean;
+  separateUntracked?: boolean;
 }
 export type WidthLoad = { status: "missing" | "invalid" | "error" } | { status: "ok"; value: SavedDockWidth };
 export const DOCK_WIDTH_FILE = "iteration-diff.json";
@@ -25,7 +26,9 @@ export function loadDockWidth(): WidthLoad {
     const data: unknown = JSON.parse(readFileSync(fd, "utf8"));
     if (!data || typeof data !== "object") return { status: "invalid" };
     const value = data as Record<string, unknown>;
-    if (value.version !== 1 || typeof value.dockWidth !== "number" || !Number.isFinite(value.dockWidth) ||
+    if ((value.version !== 1 && value.version !== 2) ||
+        (value.version === 2 && value.separateUntracked !== undefined && typeof value.separateUntracked !== "boolean") ||
+        typeof value.dockWidth !== "number" || !Number.isFinite(value.dockWidth) ||
         value.dockWidth < 30 || value.dockWidth > 60 || typeof value.rememberWidth !== "boolean" ||
         (value.autoOpen !== undefined && typeof value.autoOpen !== "boolean") ||
         (value.maximized !== undefined && typeof value.maximized !== "boolean") ||
@@ -39,7 +42,8 @@ export function loadDockWidth(): WidthLoad {
       ...(value.wrapLines !== undefined ? { wrapLines: value.wrapLines } : {}),
       ...(value.sideBySide !== undefined ? { sideBySide: value.sideBySide } : {}),
       ...(value.collapseHunks !== undefined ? { collapseHunks: value.collapseHunks } : {}),
-      ...(value.fallbackToCurrent !== undefined ? { fallbackToCurrent: value.fallbackToCurrent } : {}) } };
+      ...(value.fallbackToCurrent !== undefined ? { fallbackToCurrent: value.fallbackToCurrent } : {}),
+      ...(value.version === 2 && typeof value.separateUntracked === "boolean" ? { separateUntracked: value.separateUntracked } : {}) } };
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return { status: "missing" };
     if (error instanceof SyntaxError) return { status: "invalid" };
@@ -55,7 +59,7 @@ export function saveDockWidth(value: SavedDockWidth): void {
   const temp = join(dir, `${DOCK_WIDTH_FILE}.${randomUUID()}.tmp`);
   try {
     mkdirSync(dir, { recursive: true, mode: 0o700 });
-    writeFileSync(temp, JSON.stringify({ version: 1, ...value }) + "\n", { flag: "wx", mode: 0o600 });
+    writeFileSync(temp, JSON.stringify({ version: 2, ...value }) + "\n", { flag: "wx", mode: 0o600 });
     renameSync(temp, target);
   } finally {
     try { unlinkSync(temp); } catch (error) {

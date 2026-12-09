@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { TextDecoder } from "node:util";
 import type { CaptureState, CapturedWindow } from "../lifecycle/iteration-capture.js";
-import type { CurrentGitDiffResult } from "../snapshots/git-ops.js";
+import type { CurrentGitDiffResult, GitFileStatus } from "../snapshots/git-ops.js";
 import { detectBinaryFormat, type BinaryEntry, type FileDelta } from "../snapshots/model.js";
 
 export interface IterationView {
@@ -9,6 +9,46 @@ export interface IterationView {
   readonly title: string;
   readonly notices: readonly string[];
   readonly files: readonly DiffFile[];
+  readonly omittedFilePaths?: readonly string[];
+  readonly captureIncomplete?: boolean;
+  readonly sections?: readonly DiffSection[];
+}
+
+export interface DiffSection {
+  readonly start: number;
+  readonly count: number;
+  readonly label: "Tracked" | "Untracked";
+}
+
+export function diffSectionTitle(section: DiffSection): string {
+  return `── ${section.label} (${section.count} ${section.count === 1 ? "file" : "files"}) ──`;
+}
+
+/** Reorder the already budgeted view, never rebuild a separate diff per section. */
+export function separateUntrackedFiles(view: IterationView, statuses: ReadonlyMap<string, GitFileStatus>): IterationView {
+  const tracked: DiffFile[] = [];
+  const untracked: DiffFile[] = [];
+  const sections: DiffSection[] = [];
+  const notices: string[] = [];
+  for (const file of view.files) {
+    const status = statuses.get(file.path);
+    if (status === "ignored" || (file.previousPath && statuses.get(file.previousPath) === "ignored")) continue;
+    (status === "untracked" ? untracked : tracked).push(file);
+  }
+  if (tracked.length) sections.push({ start: 0, count: tracked.length, label: "Tracked" });
+  if (untracked.length) sections.push({ start: tracked.length, count: untracked.length, label: "Untracked" });
+  let omittedTracked = 0;
+  let omittedUntracked = 0;
+  for (const path of view.omittedFilePaths ?? []) {
+    const status = statuses.get(path);
+    if (status === "untracked") omittedUntracked++;
+    else if (status !== "ignored") omittedTracked++;
+  }
+  if (omittedTracked) notices.push(`Tracked: ${omittedTracked} omitted by the shared file limit.`);
+  if (omittedUntracked) notices.push(`Untracked: ${omittedUntracked} omitted by the shared file limit.`);
+  if (view.captureIncomplete) notices.push("Incomplete capture: tracked or untracked changes may be missing.");
+  if (view.files.length && !sections.length && !notices.length) notices.push("No reviewable changes after Git exclusions.");
+  return { ...view, files: [...tracked, ...untracked], sections, notices: [...notices, ...view.notices] };
 }
 
 export interface DiffFile {
@@ -716,7 +756,7 @@ function windowNotices(window: CapturedWindow): string[] {
   if (window.attribution === "grouped") notices.push(`Ventana agrupada (${window.inputCount} entradas observadas): no es la última iteración individual.`);
   if (window.attribution === "unverified") notices.push(reasonText.unverified);
   if (window.status !== "complete") notices.push(reasonText[window.status]);
-  if (window.delta.status === "partial" || !window.before.enumerationComplete || !window.after.enumerationComplete) {
+  if (windowCaptureIncomplete(window)) {
     notices.push("Captura incompleta: pueden faltar archivos o cambios; la ausencia de cambios no demuestra un resultado vacío.");
   }
   if (window.before.omitted.size || window.after.omitted.size) {
@@ -736,6 +776,10 @@ function windowNotices(window: CapturedWindow): string[] {
   }
   if (issues.length) notices.push(`Avisos de captura: ${issues.join(", ")}${extra ? "; más avisos omitidos por límite" : ""}.`);
   return notices;
+}
+
+function windowCaptureIncomplete(window: CapturedWindow): boolean {
+  return window.delta.status === "partial" || !window.before.enumerationComplete || !window.after.enumerationComplete;
 }
 
 export function createIterationView(state: CaptureState, customLimits?: Partial<IterationDiffLimits>): IterationView {
@@ -760,7 +804,9 @@ export function createIterationView(state: CaptureState, customLimits?: Partial<
   const title = window.attribution === "grouped" ? "Ventana agrupada · diff neto" :
     window.attribution === "unverified" ? "Ventana sin atribución individual verificada" :
     window.status === "complete" ? "Última iteración" : "Iteración · resultado no completo";
-  return { key: JSON.stringify([state.state, window.id.sessionId, window.id.root, window.id.runtimeEpoch, window.id.sequence, window.attribution, window.status]), title, notices, files };
+  return { key: JSON.stringify([state.state, window.id.sessionId, window.id.root, window.id.runtimeEpoch, window.id.sequence, window.attribution, window.status]),
+    title, notices, files, captureIncomplete: windowCaptureIncomplete(window),
+    omittedFilePaths: window.delta.changes.slice(limits.files).map(file => file.path) };
 }
 
 /** Build an IterationView from a read-only Current (working tree vs HEAD) Git diff. */
@@ -783,7 +829,8 @@ export function createCurrentGitView(
       ? "Net diff between HEAD and working tree (read-only); includes staged, unstaged, and untracked files."
       : "Net diff against unborn HEAD (no commits yet); includes all tracked and untracked files.",
   ];
-  if (result.delta.status === "partial" || !result.before.enumerationComplete || !result.after.enumerationComplete) {
+  const captureIncomplete = result.delta.status === "partial" || !result.before.enumerationComplete || !result.after.enumerationComplete;
+  if (captureIncomplete) {
     notices.push("Captura incompleta: pueden faltar archivos o cambios; la ausencia de cambios no demuestra un resultado vacío.");
   }
   const budget: Budget = { bytes: limits.bytes, lines: limits.lines, work: limits.work };
@@ -798,6 +845,8 @@ export function createCurrentGitView(
     title: result.hasHead ? "DIFF · Current (HEAD)" : "DIFF · Current (No commits)",
     notices,
     files,
+    captureIncomplete,
+    omittedFilePaths: result.delta.changes.slice(limits.files).map(file => file.path),
   };
 }
 

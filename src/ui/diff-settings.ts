@@ -21,19 +21,23 @@ export interface DiffSettings {
   sideBySide: boolean;
   collapseHunks: boolean;
   fallbackToCurrent: boolean;
+  separateUntracked: boolean;
 }
 export const SETTINGS_ENTRY = "iteration-diff-settings";
+export const SETTINGS_VERSION = 2;
 export const DEFAULT_SETTINGS: Readonly<DiffSettings> = {
   dockWidth: 45, lineNumbers: true, filePaths: "Smart", collapseFiles: true,
   rememberWidth: true, autoOpen: false, maximized: false, wrapLines: false,
-  sideBySide: false, collapseHunks: false, fallbackToCurrent: false,
+  sideBySide: false, collapseHunks: false, fallbackToCurrent: false, separateUntracked: false,
 };
 
 /** Invalid or future payloads cannot grant automatic-opening consent. */
 export function parseSettings(data: unknown): DiffSettings | undefined {
   if (!data || typeof data !== "object") return;
   const d = data as Record<string, unknown>;
-  if (d.version !== 1 || typeof d.dockWidth !== "number" || !Number.isFinite(d.dockWidth) ||
+  if ((d.version !== 1 && d.version !== SETTINGS_VERSION) ||
+      (d.version === SETTINGS_VERSION && typeof d.separateUntracked !== "boolean") ||
+      typeof d.dockWidth !== "number" || !Number.isFinite(d.dockWidth) ||
       d.dockWidth < 30 || d.dockWidth > 60 ||
       typeof d.lineNumbers !== "boolean" || typeof d.collapseFiles !== "boolean" ||
       typeof d.rememberWidth !== "boolean" || typeof d.autoOpen !== "boolean" ||
@@ -47,7 +51,8 @@ export function parseSettings(data: unknown): DiffSettings | undefined {
     filePaths: d.filePaths as DiffSettings["filePaths"], collapseFiles: d.collapseFiles,
     rememberWidth: d.rememberWidth, autoOpen: d.autoOpen, maximized: d.maximized ?? false,
     wrapLines: d.wrapLines ?? false, sideBySide: d.sideBySide ?? false,
-    collapseHunks: d.collapseHunks ?? false, fallbackToCurrent: d.fallbackToCurrent ?? false };
+    collapseHunks: d.collapseHunks ?? false, fallbackToCurrent: d.fallbackToCurrent ?? false,
+    separateUntracked: d.version === SETTINGS_VERSION && d.separateUntracked === true };
 }
 
 export function restoreSettings(entries: readonly { type: string; customType?: string; data?: unknown }[]): DiffSettings {
@@ -72,6 +77,7 @@ export const SETTING_ITEMS = [
   { id: "sideBySide", label: "Side-by-side view" },
   { id: "collapseHunks", label: "Collapse hunks by default" },
   { id: "fallbackToCurrent", label: "Fallback to Current (Git)" },
+  { id: "separateUntracked", label: "Separate untracked files" },
 ] as const;
 
 export class DiffSettingsComponent implements Component {
@@ -144,11 +150,8 @@ export class DiffSettingsComponent implements Component {
       } else if (item.id === "collapseHunks") {
         const raw = this.settings.collapseHunks ? "On" : "Off";
         valueStr = isSelected ? this.theme.fg("accent", raw) : this.theme.fg("muted", raw);
-      } else if (item.id === "fallbackToCurrent") {
-        const raw = this.settings.fallbackToCurrent ? "On" : "Off";
-        valueStr = isSelected ? this.theme.fg("accent", raw) : this.theme.fg("muted", raw);
       } else {
-        const raw = this.settings.autoOpen ? "On" : "Off";
+        const raw = this.settings[item.id] ? "On" : "Off";
         valueStr = isSelected ? this.theme.fg("accent", raw) : this.theme.fg("muted", raw);
       }
 
@@ -159,7 +162,7 @@ export class DiffSettingsComponent implements Component {
     if (this.isEditingDockWidth) {
       lines.push(truncateToWidth(this.theme.fg("dim", "  ←/→: adjust (30%–60%) · Enter: confirm · Esc: cancel"), width));
     } else {
-      lines.push(truncateToWidth(this.theme.fg("dim", "  Width saved per user; other settings per branch · ↑/↓: navigate · Enter: edit/toggle · Esc: close"), width));
+      lines.push(truncateToWidth(this.theme.fg("dim", "  ↑/↓: navigate · Enter: edit/toggle · Esc: close"), width));
     }
 
     return lines;
@@ -285,12 +288,7 @@ export class DiffSettingsComponent implements Component {
         this.tui.requestRender();
         return;
       }
-      if (this.selectedIndex === 10) {
-        this.settings = { ...this.settings, fallbackToCurrent: !this.settings.fallbackToCurrent };
-        this.onChange(this.settings);
-        this.tui.requestRender();
-        return;
-      }
+      this.toggleBoolean();
       return;
     }
 
@@ -354,13 +352,16 @@ export class DiffSettingsComponent implements Component {
         this.tui.requestRender();
         return;
       }
-      if (this.selectedIndex === 10) {
-        this.settings = { ...this.settings, fallbackToCurrent: !this.settings.fallbackToCurrent };
-        this.onChange(this.settings);
-        this.tui.requestRender();
-        return;
-      }
+      this.toggleBoolean();
     }
+  }
+
+  private toggleBoolean(): void {
+    const { id } = SETTING_ITEMS[this.selectedIndex]!;
+    if (id === "dockWidth" || id === "filePaths") return;
+    this.settings = { ...this.settings, [id]: !this.settings[id] };
+    this.onChange(this.settings);
+    this.tui.requestRender();
   }
 
   handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {

@@ -61,8 +61,11 @@ Run `/diff-settings` to configure preferences. Per-user preferences persist in `
 | Side-by-side view | Off | On / Off |
 | Collapse hunks by default | Off | On / Off |
 | Fallback to Current (Git) | Off | On / Off |
+| Separate untracked files | Off | On / Off |
 | Dock width | 45% | 30–60% |
 | Remember dock width | On | On / Off |
+
+**Separate untracked files** groups `Last iteration`, `Current (HEAD)`, and `History` into tracked changes first, then untracked changes. Classification uses Git status when the view opens, the source changes, or the setting is turned on. A new file that's already staged belongs in Tracked; an edited pre-existing untracked file belongs in Untracked. The setting does not add files to the review, and has no effect outside Git. The sections share all diff limits. `C` copies the sections in panel order; `c` copies just the selection as before.
 
 ## Compatibility
 

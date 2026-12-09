@@ -187,16 +187,20 @@ test("global preferences persist maximized, accept legacy files and reject inval
   const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
   process.env.PI_CODING_AGENT_DIR = dir;
   try {
-    saveDockWidth({ dockWidth: 50, rememberWidth: true, autoOpen: true, maximized: true, wrapLines: true });
-    const loaded = loadDockWidth();
-    assert.deepEqual(loaded.status === "ok" && loaded.value,
-      { dockWidth: 50, rememberWidth: true, autoOpen: true, maximized: true, wrapLines: true });
+    const saved = { dockWidth: 50, rememberWidth: true, autoOpen: true, maximized: true, wrapLines: true, separateUntracked: true };
+    saveDockWidth(saved);
+    assert.deepEqual(loadDockWidth(), { status: "ok", value: saved });
     await writeFile(join(dir, DOCK_WIDTH_FILE),
-      JSON.stringify({ version: 1, dockWidth: 40, rememberWidth: false }) + "\n", { encoding: "utf8" });
+      JSON.stringify({ version: 1, dockWidth: 40, rememberWidth: false, separateUntracked: true }) + "\n", { encoding: "utf8" });
     const legacy = loadDockWidth();
     assert.equal(legacy.status, "ok");
     assert.equal(legacy.status === "ok" && legacy.value.maximized, undefined);
     assert.equal(legacy.status === "ok" && legacy.value.wrapLines, undefined);
+    assert.equal(legacy.status === "ok" && legacy.value.separateUntracked, undefined);
+    for (const data of [{ ...saved, version: 3 }, { ...saved, version: 2, separateUntracked: "On" }]) {
+      await writeFile(join(dir, DOCK_WIDTH_FILE), JSON.stringify(data));
+      assert.equal(loadDockWidth().status, "invalid");
+    }
     await writeFile(join(dir, DOCK_WIDTH_FILE),
       JSON.stringify({ version: 1, dockWidth: 40, rememberWidth: false, maximized: "yes" }) + "\n",
       { encoding: "utf8" });

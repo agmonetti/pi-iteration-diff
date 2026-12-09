@@ -124,19 +124,40 @@ export async function getGitFileStatuses(
     for (const p of paths) result.set(p, "not-git");
     return result;
   }
-  let porcelain: PorcelainEntry[];
   try {
-    const out = await runGit(
-      root,
-      ["status", "--porcelain=v1", "-z", "--untracked-files=all", "--ignored=matching"],
-      signal,
-      16 * 1024 * 1024,
-    );
-    porcelain = parsePorcelainZ(out);
+    return await readGitStatuses(root, paths, signal, "--ignored=matching");
   } catch {
     for (const p of paths) result.set(p, "not-git");
     return result;
   }
+}
+
+/** Review-time classification: undefined for non-Git; status failures are not empty results. */
+export async function classifyDiffPaths(
+  root: string, paths: readonly string[], signal: AbortSignal,
+): Promise<ReadonlyMap<string, GitFileStatus> | undefined> {
+  if (!await gitTopLevel(root, signal)) return undefined;
+  if (!paths.length) return new Map();
+  const [statuses, ignoredTracked] = await Promise.all([
+    // Enumerate ignored files individually, including children of ignored directories.
+    readGitStatuses(root, paths, signal, "--ignored=traditional"),
+    // Porcelain omits ignore matches for indexed files; honor the snapshot policy here too.
+    runGit(root, ["ls-files", "-z", "--cached", "--ignored", "--exclude-standard"], signal, 16 * 1024 * 1024),
+  ]);
+  for (const path of ignoredTracked.toString("utf8").split("\0")) {
+    if (statuses.has(path)) statuses.set(path, "ignored");
+  }
+  return statuses;
+}
+
+async function readGitStatuses(
+  root: string, paths: readonly string[], signal: AbortSignal, ignoredMode: string,
+): Promise<Map<string, GitFileStatus>> {
+  const result = new Map<string, GitFileStatus>();
+  if (!paths.length) return result;
+  const out = await runGit(root, ["status", "--porcelain=v1", "-z", "--untracked-files=all", ignoredMode],
+    signal, 16 * 1024 * 1024);
+  const porcelain = parsePorcelainZ(out);
   const byPath = new Map<string, GitFileStatus>();
   for (const entry of porcelain) {
     const status = classifyPorcelain(entry.x, entry.y);
