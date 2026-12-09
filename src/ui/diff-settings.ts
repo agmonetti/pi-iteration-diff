@@ -134,11 +134,12 @@ export class DiffSettingsComponent implements Component {
 
     for (let i = start; i < end; i++) {
       const item = SETTING_ITEMS[i];
+      const isSelected = this.selectedIndex === i;
       if (!item) {
-        lines.push(truncateToWidth(`${this.selectedIndex === i ? "→ " : "  "}Keybindings  ›`, width));
+        const label = isSelected ? this.theme.fg("accent", "→ Keybindings  ›") : "  Keybindings  ›";
+        lines.push(truncateToWidth(label, width));
         continue;
       }
-      const isSelected = this.selectedIndex === i;
       const prefix = isSelected ? this.theme.fg("accent", "→ ") : "  ";
       const labelPadded = item.label.padEnd(maxLabelWidth, " ");
       const labelStr = isSelected ? this.theme.fg("accent", labelPadded) : labelPadded;
@@ -258,7 +259,7 @@ export class DiffSettingsComponent implements Component {
 
     if (kb.matches(data, "tui.select.confirm") || matchesKey(data, "enter") || data === " ") {
       if (this.keymaps && this.selectedIndex === SETTING_ITEMS.length) {
-        this.keymapMenu = new KeymapMenu(this.keymaps, () => { this.keymapMenu = undefined; });
+        this.keymapMenu = new KeymapMenu(this.keymaps, () => { this.keymapMenu = undefined; }, this.theme);
         this.tui.requestRender();
         return;
       }

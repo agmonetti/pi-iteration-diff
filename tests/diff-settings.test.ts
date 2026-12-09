@@ -221,14 +221,15 @@ test("showDiffSettings covers whole terminal rows without replacing Pi's editor"
 test("settings and keybindings keep the selected row visible in a short pane", () => {
   const terminal = { rows: 8 };
   const tui = { terminal, requestRender() {} } as unknown as TUI;
-  const theme = { fg: (_r: string, t: string) => t, bold: (t: string) => t } as unknown as Theme;
+  const theme = { fg: (role: string, text: string) => role === "accent" ? `\x1b[35m${text}\x1b[39m` : text,
+    bold: (text: string) => text } as unknown as Theme;
   const comp = new DiffSettingsComponent(tui, theme, DEFAULT_SETTINGS, () => {}, () => {}, {
     current: () => ({}), save() {},
   });
   comp.handleInput("\x1b[A"); // Wrap to Keybindings.
   const lines = comp.render(48);
   assert.ok(lines.length <= terminal.rows);
-  assert.match(lines.join("\n"), /→ Keybindings/);
+  assert.ok(lines.includes("\x1b[35m→ Keybindings  ›\x1b[39m"));
   assert.match(lines.at(-1)!, /Esc: close/);
   const y = lines.findIndex(line => line.includes("→ Keybindings"));
   comp.handleMouse({ type: "click", button: "left", x: 5, y, screenX: 5, screenY: y, width: 48, height: lines.length, shift: false, alt: false, ctrl: false });

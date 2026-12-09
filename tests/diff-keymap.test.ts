@@ -71,12 +71,16 @@ test("key settings capture validates before saving, supports add/unbind/reset, a
   let overrides: KeyOverrides = {};
   let writes = 0;
   let backs = 0;
-  const menu = new KeymapMenu({ current: () => overrides, save(next) { overrides = next; writes++; } }, () => { backs++; });
+  const menu = new KeymapMenu({ current: () => overrides, save(next) { overrides = next; writes++; } }, () => { backs++; }, {
+    fg: (role, text) => role === "accent" ? `\x1b[35m${text}\x1b[39m` : text,
+  });
   const key = (data: string): void => menu.handleInput(data);
   const rendered = () => menu.render(100, 12).join("\n");
   assert.match(rendered(), /global.open: F6 \(Default\)/);
+  assert.ok(rendered().includes("\x1b[35mEnter\x1b[39m: replace"));
   key("\x1b[B"); key("\x1b[B"); key("\r");
   assert.equal(menu.capturesKey, true);
+  assert.ok(rendered().includes("\x1b[35mEsc\x1b[39m: cancel · \x1b[35mBackspace\x1b[39m: reset"));
   key("a"); assert.match(rendered(), /panel.close and panel.append/);
   key("\x03"); assert.match(rendered(), /reserved/);
   assert.equal(writes, 0);
@@ -89,7 +93,7 @@ test("key settings capture validates before saving, supports add/unbind/reset, a
   key("\r"); key("x"); key("\r"); key("\x7f"); assert.equal(overrides["panel.close"], undefined);
   key("\r"); key("x");
   for (let i = 0; i < 5; i++) key("\x1b[6~");
-  key("\r"); assert.match(rendered(), /Reset all\?/);
+  key("\r"); assert.ok(rendered().includes("Reset all? \x1b[35mEnter\x1b[39m: confirm"));
   key("\x1b"); assert.deepEqual(overrides["panel.close"], ["x"]);
   key("\r"); key("\r"); assert.deepEqual(overrides, {});
   key("\x1b"); assert.equal(backs, 1);

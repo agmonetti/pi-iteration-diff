@@ -1,5 +1,15 @@
 # PROGRESS.md — Project Living Log
 
+### 2026-12-09 — Highlight Keybindings and its footer hints
+
+- The selected Keybindings row and key names in its browse, capture, and reset-confirmation footers use the active theme's accent color. No navigation or storage changes.
+- `npm run check`: **PASS**, typecheck and 243 tests on Arch Linux / Node v26.13.1, including ANSI assertions. Isolated `python3 tests/pty-smoke.py` with Pi 1.8.0: **PASS**. Live Herdr theme check **NOT RUN**; no installation update.
+
+### 2026-12-09 — Roll out the settings rendering fix
+
+- User-authorized `git push origin main` and installed-checkout fast-forward from `89f1ac7` to `b6704bb`: **PASS**. SHA-256 checks verified that existing preferences and the installed checkout's modified `package-lock.json` were unchanged. No Herdr integration files changed.
+- Next: user runs `/reload` and opens `/diff-settings` in the reported Herdr pane. Live visual validation **NOT RUN**.
+
 ### 2026-12-09 — Fix settings overlapping the transcript
 
 - `3fc5bc5` moved `/diff-settings` from inline UI to Pi's default centered overlay. Pi's 80-column default sliced across transcript rows in wide panes; the preferences list also did not fit short panes. Settings now use a separated, full-width bottom overlay. Both menus keep the selected row visible on resize, and preference clicks use the same visible range as rendering. The native editor is not replaced, and settings and shortcut persistence are unchanged.

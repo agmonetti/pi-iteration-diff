@@ -1,3 +1,4 @@
+import type { Theme } from "@earendil-works/pi-coding-agent";
 import { getKeybindings, isKeyRelease, matchesKey, parseKey, truncateToWidth } from "@earendil-works/pi-tui";
 import { ACTIONS, canonicalKey, keyLabel, keymapError, piKeyConflict, resolveKeymap, type ActionId, type KeyOverrides } from "./keymap.js";
 
@@ -11,7 +12,8 @@ export class KeymapMenu {
   private mode: "replace" | "add" | "reset" | undefined;
   private message = "";
 
-  constructor(private readonly settings: KeymapSettings, private readonly back: () => void) {}
+  constructor(private readonly settings: KeymapSettings, private readonly back: () => void,
+    private readonly theme: Pick<Theme, "fg">) {}
 
   get capturesKey(): boolean { return this.mode === "replace" || this.mode === "add"; }
 
@@ -22,9 +24,10 @@ export class KeymapMenu {
       "Reset all keybindings"];
     const count = Math.max(1, height - 3);
     const start = Math.max(0, Math.min(this.row - Math.floor(count / 2), rows.length - count));
-    const footer = this.mode === "reset" ? "Reset all? Enter: confirm · Esc: cancel" : this.capturesKey
-      ? "Press a key · Esc: cancel · Backspace: reset"
-      : "Enter: replace · +: add · -: unbind · Delete: reset · Esc: back";
+    const key = (name: string): string => this.theme.fg("accent", name);
+    const footer = this.mode === "reset" ? `Reset all? ${key("Enter")}: confirm · ${key("Esc")}: cancel` : this.capturesKey
+      ? `Press a key · ${key("Esc")}: cancel · ${key("Backspace")}: reset`
+      : `${key("Enter")}: replace · ${key("+")}: add · ${key("-")}: unbind · ${key("Delete")}: reset · ${key("Esc")}: back`;
     const lines = rows.slice(start, start + count).map((line, index) => `${index + start === this.row ? "→" : " "} ${line}`);
     if (height >= 2) lines.unshift("Diff Settings / Keybindings");
     if (height >= 3) lines.push(footer);
