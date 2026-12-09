@@ -3,6 +3,7 @@ import { truncateToWidth } from "@earendil-works/pi-tui";
 import { mountDock, type DockHandle } from "./ui/layout-adapter.js";
 import { DiffPanel, type Actions, type Role } from "./ui/diff-panel.js";
 import { createClipboardWriter } from "./ui/clipboard.js";
+import { bindDiffToggle } from "./ui/toggle-shortcut.js";
 import { openInExternalEditor, type EditorTui } from "./ui/editor-opener.js";
 import { createCurrentGitView, createHistoryWindowView, createIterationView, separateUntrackedFiles, type IterationView } from "./diffs/iteration-diff.js";
 import { registerCaptureLifecycle } from "./lifecycle/pi-lifecycle.js";
@@ -17,6 +18,8 @@ export default function iterationDiff(pi: ExtensionAPI): void {
   let dock: DockHandle | undefined;
   let panel: DiffPanel | undefined;
   let modalOpen = false;
+  let closeModal: (() => void) | undefined;
+  let toggleShortcut: ReturnType<typeof bindDiffToggle>;
   let settings = { ...DEFAULT_SETTINGS };
   let savedWidth: SavedDockWidth | undefined;
   let owner: ExtensionContext | undefined;
@@ -120,6 +123,8 @@ export default function iterationDiff(pi: ExtensionAPI): void {
     shownState = undefined;
   };
   const dismiss = (): void => {
+    closeModal?.();
+    closeModal = undefined;
     close();
     owner?.ui.setWidget("iteration-diff", undefined);
     owner = undefined;
@@ -197,7 +202,12 @@ export default function iterationDiff(pi: ExtensionAPI): void {
     // full view would hide a still-focused editor and keystrokes would land invisibly.
     if (settings.maximized) opened?.focusPanel();
   });
-  pi.on("session_shutdown", () => { settingsGeneration++; dismiss(); });
+  pi.on("session_shutdown", () => {
+    settingsGeneration++;
+    toggleShortcut?.dispose();
+    toggleShortcut = undefined;
+    dismiss();
+  });
 
   const styleFor = (ctx: ExtensionContext) => (role: Role, text: string): string => {
     if (role === "bold") return ctx.ui.theme.bold(text);
@@ -266,13 +276,14 @@ export default function iterationDiff(pi: ExtensionAPI): void {
     ctx.ui.notify(`${reason}; opened modal diff view (Esc/q closes)`, "info");
     let modalPanel: DiffPanel | undefined;
     try {
+      // Inline custom screens restore text with setText(), resetting the native cursor.
       await ctx.ui.custom<void>((tui, _theme, _keys, done) => {
-        const finish = (): void => { done(); };
+        const finish = closeModal = (): void => { done(); };
         modalPanel = new DiffPanel(
           sharedActions(ctx, tui, {
             render: () => tui.requestRender(),
             editor: finish,
-            close: finish,
+            close: manualDismiss,
           }),
           { ...settings, maximized: true },
         );
@@ -284,8 +295,9 @@ export default function iterationDiff(pi: ExtensionAPI): void {
           applySource(ctx, { kind: "current" });
         }
         return modalPanel;
-      });
+      }, { overlay: true, overlayOptions: { width: "100%" } });
     } finally {
+      closeModal = undefined;
       modalOpen = false;
       if (panel === modalPanel) {
         clearGrouping();
@@ -302,6 +314,7 @@ export default function iterationDiff(pi: ExtensionAPI): void {
       if (ctx.mode !== "tui") {
         ctx.ui.notify("Diff requires Pi TUI", "warning"); return;
       }
+      toggleShortcut?.rememberEditor();
       const version = ++generation;
       const preferencesVersion = settingsGeneration;
       const sessionId = ctx.sessionManager.getSessionId();
@@ -373,12 +386,13 @@ export default function iterationDiff(pi: ExtensionAPI): void {
     if (!dock) await open(ctx);
     dock?.focusPanel();
   };
+  const toggle = async (ctx: ExtensionContext): Promise<void> => {
+    if (dock || modalOpen) { manualDismiss(); return; }
+    await openAndFocus(ctx);
+  };
   const command = {
     description: "Toggle the last observed iteration diff (F6 opens/focuses files)",
-    handler: async (_args: string, ctx: ExtensionContext): Promise<void> => {
-      if (dock) { manualDismiss(); return; }
-      await openAndFocus(ctx);
-    },
+    handler: (_args: string, ctx: ExtensionContext): Promise<void> => toggle(ctx),
   };
   pi.registerShortcut("f6", { description: "Open or focus diff", handler: openAndFocus });
   const settingsCommand = {
@@ -473,6 +487,8 @@ export default function iterationDiff(pi: ExtensionAPI): void {
   let registeredCommands = false;
   pi.on("session_start", (_event, ctx) => {
     restore(ctx);
+    toggleShortcut?.dispose();
+    toggleShortcut = bindDiffToggle(ctx, () => panel, () => toggle(ctx));
     if (registeredCommands) return;
     if (pi.getCommands().some(entry => entry.name === "diff" || entry.name.startsWith("diff:"))) {
       ctx.ui.notify("/diff is occupied; use F6 to open the diff dock", "info");

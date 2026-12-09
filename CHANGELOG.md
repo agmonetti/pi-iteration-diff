@@ -5,6 +5,16 @@ All notable changes to `pi-iteration-diff` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- `F7` toggles the diff from the editor or diff view, including the narrow modal fallback, without overriding existing bindings. `F6` still opens or focuses.
+
+### Fixed
+
+- Closing the modal fallback now preserves the native editor cursor by using a Pi overlay instead of replacing and restoring the draft.
+
 ## [0.2.0] - 2026-11-27
 
 ### Added

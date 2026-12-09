@@ -2,6 +2,7 @@
 import fcntl
 import os
 import pty
+import re
 import select
 import shutil
 import signal
@@ -35,6 +36,12 @@ def main():
                                  stderr=slave, start_new_session=True)
         os.close(slave)
         output = bytearray()
+        f7 = b"\x1b[18~"
+
+        def resize(columns):
+            fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 30, columns, 0, 0))
+            child.send_signal(signal.SIGWINCH)
+            pump()
 
         def pump(seconds=1):
             until = time.monotonic() + seconds
@@ -51,6 +58,9 @@ def main():
         def send(data):
             os.write(master, data)
             pump()
+
+        def text_since(start):
+            return re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]", b"", output[start:])
 
         try:
             pump(4)
@@ -71,6 +81,35 @@ def main():
             send(b"\x1b[17~")  # F6 opens the closed dock
             send(b"\x1b")
             send(b"/reload\r")
+
+            send(b"F7-DRAFT\x1b[D\x1b[D")
+            start = len(output)
+            send(f7)
+            assert b"DIFF" in output[start:], "F7 did not open the dock"
+            start = len(output)
+            send(f7)  # close with panel focused
+            send(b"X")
+            assert b"F7-DRAXFT" in text_since(start), "F7 did not restore editor focus and cursor"
+            start = len(output)
+            send(f7)
+            assert b"DIFF" in output[start:], "F7 did not reopen the dock"
+            send(b"\t")  # leave dock open and focus editor
+            start = len(output)
+            send(f7)
+            send(b"Y")
+            assert b"F7-DRAXYFT" in text_since(start), "F7 from the editor did not preserve the draft and cursor"
+            assert b"DIFF" not in output[start:], "F7 from the editor did not close the dock"
+
+            resize(72)
+            start = len(output)
+            send(f7)
+            assert b"DIFF" in output[start:] and b"Esc: close" in output[start:], "F7 did not open the narrow modal"
+            start = len(output)
+            send(f7)
+            send(b"Z")
+            assert b"F7-DRAXYZFT" in text_since(start), "F7 did not close the modal and restore the draft cursor"
+            resize(120)
+            send(b"\x03")
             send(b"/diff\r")
             assert b"Failed to load extension" not in output
             assert b"Layout desconocido" not in output
@@ -80,7 +119,7 @@ def main():
             pump(2)
             assert child.poll() == 0, "Pi did not exit cleanly"
             assert b"\x1b[?1006l" in output, "mouse reset missing"
-            print("PASS: native installed package Pi PTY startup (no -e), manual /diff and F6 opening, native draft, F6/Esc, reload, clean exit/mouse reset")
+            print("PASS: isolated Pi PTY /diff, F6, reload, F7 from both focuses, narrow modal, draft/cursor, clean exit/mouse reset")
             print("LIMIT: ANSI stream assertions outside Git; no visual/manual Herdr validation or lifecycle model run")
         except Exception:
             # Only synthetic isolated content is printed, never a real session transcript.

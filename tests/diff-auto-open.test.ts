@@ -6,8 +6,8 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { test } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
-import { initTheme, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { Container, ScrollView, TuiAltScreen, VStack, stripTerminalSequences,
+import { initTheme, type ExtensionAPI, type ExtensionContext, type TerminalInputHandler } from "@earendil-works/pi-coding-agent";
+import { Container, ScrollView, TuiAltScreen, VStack, getKeybindings, matchesKey, stripTerminalSequences,
   type Component, type Terminal, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import iterationDiff from "../src/index.js";
 import { defaultLimits } from "../src/snapshots/capture.js";
@@ -49,13 +49,20 @@ async function fixture(autoOpen: boolean, agentDir?: string, nonGit = false) {
     },
   } as unknown as ExtensionAPI;
   const tui = new TuiAltScreen(new TestTerminal());
-  const editor: Component = { invalidate() {}, render: () => ["draft"] };
+  let foreignF7 = false;
+  let foreignPresses = 0;
+  const editor = { invalidate() {}, render: () => ["draft"], onExtensionShortcut(data: string) {
+    if (!foreignF7 || !matchesKey(data, "f7")) return false;
+    foreignPresses++;
+    return true;
+  } };
   const chat = new Container();
   tui.addChild(chat); tui.addChild(editor);
   const native = new VStack([new ScrollView(chat), new VStack([editor])]);
   tui.setLayoutRoot(native); tui.setFocus(editor);
   let widget: (Component & { dispose?: () => void }) | undefined;
   let opens = 0;
+  let terminalInput: TerminalInputHandler | undefined;
   let draft = "existing draft";
   let writes = 0;
   let settingsKeys: string[] = [];
@@ -73,7 +80,12 @@ async function fixture(autoOpen: boolean, agentDir?: string, nonGit = false) {
         assert.ok(done);
       },
       notify(message: string) { notifications.push(message); }, getEditorText: () => draft, setEditorText(text: string) { writes++; draft = text; },
-      setWidget(_id: string, factory?: (tui: TuiAltScreen) => Component & { dispose?: () => void }) {
+      onTerminalInput(handler: TerminalInputHandler) {
+        terminalInput = handler;
+        return () => { terminalInput = undefined; };
+      },
+      setWidget(id: string, factory?: (tui: TuiAltScreen) => Component & { dispose?: () => void }) {
+        if (id !== "iteration-diff") { factory?.(tui); return; }
         widget?.dispose?.(); widget = undefined;
         if (factory) { widget = factory(tui); opens++; }
       },
@@ -85,8 +97,11 @@ async function fixture(autoOpen: boolean, agentDir?: string, nonGit = false) {
   iterationDiff(pi);
   await dispatch("session_start");
   let sequence = 0;
-  return { ctx, tui, editor, commands, shortcuts, handlers, dispatch, w,
+  return { ctx, tui, editor, native, commands, shortcuts, handlers, dispatch, w,
     opens: () => opens, writes: () => writes, draft: () => draft,
+    pressF7: () => terminalInput?.("\x1b[18~"),
+    bindForeignF7() { foreignF7 = true; },
+    foreignPresses: () => foreignPresses,
     widgetOpen: () => widget !== undefined,
     entries: () => entries,
     failPersistence() { failPersistence = true; }, notifications,
@@ -133,6 +148,73 @@ test("manual /diff focuses for keyboard navigation, closes to editor; F6 opens o
     assert.equal(f.tui.getFocusedComponent(), f.editor, "Esc returns to editor");
     assert.equal(f.writes(), 0); assert.equal(f.draft(), "existing draft");
   } finally { await f.close(); }
+});
+
+test("F7 manually toggles the mounted dock from both focuses and suppresses auto-open for that iteration", async () => {
+  const f = await fixture(true);
+  try {
+    await f.w.write("staged.txt", "preserve the index\n");
+    await f.w.git("add", "--", "staged.txt");
+    await f.begin();
+    const before = await f.w.git("status", "--porcelain");
+    const index = await readFile(join(f.w.root, ".git/index"));
+    await f.commands.get("diff")!.handler("", f.ctx);
+    assert.notEqual(f.tui.getFocusedComponent(), f.editor);
+    assert.deepEqual(f.pressF7(), { consume: true });
+    assert.equal(f.widgetOpen(), false);
+    assert.equal(f.tui.getFocusedComponent(), f.editor);
+    await f.finish();
+    assert.equal(f.opens(), 1, "manual dismissal while capturing suppresses auto-open");
+    assert.deepEqual(f.pressF7(), { consume: true });
+    for (let i = 0; i < 100 && f.tui.getFocusedComponent() === f.editor; i++) await delay(20);
+    assert.equal(f.opens(), 2);
+    const panel = f.tui.getFocusedComponent()!;
+    assert.notEqual(panel, f.editor);
+    assert.match(panel.render(60).join("\n"), /change\.txt/);
+    panel.handleInput?.("\t");
+    assert.equal(f.tui.getFocusedComponent(), f.editor);
+    assert.deepEqual(f.pressF7(), { consume: true });
+    assert.equal(f.widgetOpen(), false);
+    assert.equal((f.tui as unknown as { layoutRoot: Component }).layoutRoot, f.native);
+    assert.equal(f.tui.getFocusedComponent(), f.editor);
+    assert.equal(f.writes(), 0);
+    assert.equal(f.draft(), "existing draft");
+    assert.deepEqual(await f.w.git("status", "--porcelain"), before);
+    assert.deepEqual(await readFile(join(f.w.root, ".git/index")), index);
+    await f.dispatch("session_shutdown");
+    assert.equal(f.pressF7(), undefined, "shutdown detaches the shortcut listener");
+  } finally { await f.close(); }
+});
+
+test("F7 defers to another extension without opening or closing the dock", async () => {
+  const f = await fixture(false);
+  try {
+    f.bindForeignF7();
+    assert.deepEqual(f.pressF7(), { consume: true });
+    assert.equal(f.foreignPresses(), 1, "the real press is delivered exactly once");
+    assert.equal(f.opens(), 0);
+    assert.match(f.notifications.join("\n"), /F7 is occupied by another extension/);
+    await f.shortcuts.get("f6")!(f.ctx);
+    assert.deepEqual(f.pressF7(), { consume: true });
+    assert.equal(f.foreignPresses(), 2);
+    assert.equal(f.widgetOpen(), true);
+  } finally { await f.close(); }
+});
+
+test("a Pi action bound to F7 is reported and the key is not consumed", async () => {
+  const bindings = getKeybindings();
+  const previous = bindings.getUserBindings();
+  bindings.setUserBindings({ ...previous, "tui.editor.cursorLeft": "f7" });
+  try {
+    const f = await fixture(false);
+    try {
+      assert.match(f.notifications.join("\n"), /F7 is bound to a Pi action/);
+      assert.equal(f.pressF7(), undefined);
+      assert.equal(f.opens(), 0);
+      await f.shortcuts.get("f6")!(f.ctx);
+      assert.equal(f.widgetOpen(), true);
+    } finally { await f.close(); }
+  } finally { bindings.setUserBindings(previous); }
 });
 
 async function waitForPanel(panel: Component, pattern: RegExp): Promise<void> {

@@ -1,5 +1,15 @@
 # PROGRESS.md — Project Living Log
 
+### 2026-12-09 — Dedicated F7 toggle (Issue #6, FR-29)
+
+- `src/index.ts` shares manual `/diff` open/close behavior with `F7`, including width persistence, focus restoration and same-iteration auto-open suppression. `F6` still opens or focuses. The modal fallback uses a Pi overlay to preserve the draft and cursor; no capture, Git, or prompt-send path was added.
+- `src/ui/toggle-shortcut.ts` isolates the Pi keyboard adapter; it leaves built-in keys to Pi and forwards an actual F7 press to Pi's existing extension dispatch first. This avoids Pi's last-registration-wins collisions. The listener is disposed at session shutdown. `src/ui/diff-panel.ts`, README and the changelog document the new key.
+- `npm run check`: **PASS** on Arch Linux 7.3.6, Node v26.13.1 — typecheck and 236 tests. Mounted cases verify both focuses, manual close before settle, focus/root restoration, listener cleanup, collision priority, and unchanged fixture Git status/index and draft.
+- `python3 tests/pty-smoke.py`: **PASS** with installed Pi 1.8.0 and npm-pinned Pi 1.4.0, fullscreen over an xterm-256color PTY. Verified F7 after `/reload`, toggle from both focuses, 72-column modal, cursor via insertion into the original draft, Ctrl+C/exit and mouse reset. The first run exposed a cursor reset in Pi's inline `custom` restore; the overlay fixes it. Raw ANSI and overlay-covered status text were removed from test assertions in favor of rendered editor text and the diff heading/footer.
+- Isolated Pi 1.8.0 collision probes: **PASS** for key routing. `/hotkeys` listed a fixture extension's F7 and the diff's F6; pressing F7 ran the fixture and reported the collision. With Pi's cursor-left mapped to F7, insertion moved left as configured and the diff did not open. F6 opened in both cases. The extra collision probe did not confirm a normal exit under the custom keymap; the standard PTY smoke verified exit with default bindings.
+- Isolated Herdr 0.9.5 client PTY → Pi 1.8.0: **PASS** for injected F7 (`ESC [ 18 ~`) from both focuses at 150 outer columns and the modal at 95 outer columns. Verified the visible pane with `herdr pane read --source visible`; draft remained intact. An initial client-stream check missed unchanged draft characters; an exit assertion based on absence of the version banner was inconclusive. No user Herdr session or integration was modified.
+- **NOT RUN:** physical terminal/keyboard, manual Herdr with the installed integration, and native macOS/Windows CI. F7 consumed upstream by the terminal cannot be diagnosed by Pi. Next: manual matrix and separately scoped key customization (#7).
+
 ### 2026-12-09 — Separate untracked files (Issue #5, FR-28)
 
 - Added the per-user `/diff-settings` toggle (Off by default; version-1 preferences still load). Last iteration, Current, and History share the same presentation path. Tracked files come first; nonempty section headers show file counts and are skipped by navigation, selection, and mouse actions. `C` copies the section headings; `c` and feedback keep their existing formats.

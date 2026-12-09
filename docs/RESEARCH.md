@@ -109,6 +109,12 @@ References are dated; interfaces may change. Save consulted versions/commits dur
 
 **Risk:** capturing drag inside diff is not the same as being able to transport it to editor in another region. Requires prototype with drag terminator, coordinates, focus, and copy/selection handling by multiplexer.
 
+### Dedicated toggle (issue #6, 2026-12-09)
+
+Pi 1.4.0 and 1.8.0 dispatch registered extension shortcuts in the editor, not in focused custom components. The last registered extension can win a collision, and Pi exposes no extension registry lookup on `ExtensionAPI`. The isolated F7 adapter uses `onTerminalInput`, yields to configured Pi actions, and delegates an actual F7 press to the native editor's shortcut dispatcher before handling it. Extension conflicts are reported on the first press and do not replace the external binding. Consequently F7 is in the diff help but is not listed as a registered extension shortcut by Pi's `/hotkeys`. Keys intercepted upstream by terminal or multiplexer bindings are not observable in Pi.
+
+The fallback uses a Pi `custom` overlay: closing an inline `custom` view calls Pi's `setText(savedText)`, moving the cursor and potentially discarding feedback appended during the view. The overlay leaves the native editor in place and lets Pi handle focus restoration.
+
 ## 7. Herdr: How It Actually Fits
 
 **Confirmed by official documentation:**

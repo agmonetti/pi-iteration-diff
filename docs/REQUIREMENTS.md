@@ -58,6 +58,7 @@ If another extension modifies files between snapshots, third-party changes may a
 | FR-26 | P2 | Auto-close split-mode dock on user message. | Submitting a new user message in Pi while the dock is open in split mode dismisses the dock immediately, freeing full viewport width for the conversation and editor during the next run. |
 | FR-27 | P2 | Copy diff text to the system clipboard. | `c` copies the current selection as the same plain text `a` appends (file header, hunk headers, `+`/`-`/` ` rows; no ANSI, colors, or line numbers); with no selection it copies the row or hunk header under the cursor, or explains that no diff line is selected. `C` copies every file, hunk, and row of the reviewed iteration in panel order, independent of scroll position, current file, or collapsed state. Copying never changes selection, cursor, editor draft, focus, or open/closed state, and never appends or sends. Success uses an info notification; a missing or rejected clipboard uses a warning and never claims a copy. A direct OSC 52 fallback is labelled unverified, payloads over the OSC 52 limit and whole diffs over the export row bound are refused, and copied text is not logged or persisted. |
 | FR-28 | P2 | Separate untracked files in `/diff-settings` (Off by default, persisted per user). | Last iteration, Current, and History put present Git `??` paths in an Untracked section after Tracked; already staged additions stay with Tracked. Ignored files are excluded, empty groups are hidden, and non-Git workspaces show a short notice without grouping. Navigation and excerpt actions skip section headers; `C` includes the headers in display order and `c` does not. The dock, source, and draft survive toggling. Both sections share the existing budgets and identify incomplete sections where the omitted paths are known. |
+| FR-29 | P2 | Toggle the dock or modal fallback with `F7` when the key is free. | Opens and focuses the same view as `/diff`; closes from the editor or diff and suppresses auto-open for that iteration. Preserves the draft and cursor without sending. Pi and existing extension bindings take precedence; `/diff` and F6 remain available. F6 still opens or focuses without toggling. |
 
 **MVP success criteria:** FR-01 to FR-15. **Full product success:** MVP + FR-16 to FR-21, or a documented exception approved by the user for a real drag-and-drop blockage. FR-22/23 are nice-to-have.
 
@@ -143,7 +144,7 @@ If another extension modifies files between snapshots, third-party changes may a
 └─────────────────────────────────────────────────────────────────────────────────────────┘
 ```
 
-- **Default:** panel hidden; `/diff` toggles it.
+- **Default:** panel hidden; `/diff` or `F7` toggles it. `F6` opens or focuses it.
 - **Default source:** `Last iteration` (last *completed*). If agent is busy, indicate last completed result and current state, without mixing states.
 - **Input:** keyboard always available; mouse inside fullscreen; click or shortcut `Add to prompt`; cross-pane drag-to-editor when spike passes.
 - **Fallback:** if stable split capability does not exist, use temporary explicit review view and warn that panel parity is absent, not simulating fulfillment.

@@ -72,7 +72,9 @@ async function modalFixture(mode: FallbackMode, autoOpen = false) {
         widget?.dispose?.();
         widget = factory ? factory(tui) : undefined;
       },
-      async custom(factory: (tui: TUI, theme: unknown, keys: unknown, done: () => void) => Component) {
+      async custom(factory: (tui: TUI, theme: unknown, keys: unknown, done: () => void) => Component,
+          options?: { overlay?: boolean }) {
+        assert.equal(options?.overlay, true, "inline Pi dialogs reset the editor cursor when dismissed");
         modalCalls++;
         modalDone = false;
         modalPanel = factory(tui, theme, {}, () => { modalDone = true; });

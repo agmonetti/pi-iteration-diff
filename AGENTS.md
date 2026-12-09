@@ -50,7 +50,7 @@ The structure is a **proposal**, not pre-existing directories. Simplify when act
 - Interaction with internals `tui.layoutRoot` / `setLayoutRoot` is encapsulated in a single `layout-adapter.ts` with capability detection, ownership, and cleanup.
 - All mutable state is delimited by **Pi session ID + repository/worktree root + iteration ID**. Do not mix panes or projects.
 - Never write to the real Git index; never create commits or stashes to capture diffs.
-- By default, the panel opens exclusively via `/diff` or `F6`. Automatic opening at the end of an iteration is permitted only if the user explicitly enabled `Auto-open after iteration` in `/diff-settings` (default **Off**). Never open during capture or due to intermediate events; do not steal editor focus, send messages, or alter drafts. Respect manual closures during the same iteration and do not present invalid or ambiguous captures as confirmed results.
+- By default, the panel opens only through manual `/diff`, `F6`, or `F7`. Automatic opening at the end of an iteration is permitted only if the user explicitly enabled `Auto-open after iteration` in `/diff-settings` (default **Off**). Never open during capture or due to intermediate events; do not steal editor focus, send messages, or alter drafts. Respect manual closures during the same iteration and do not present invalid or ambiguous captures as confirmed results.
 
 ## 3. Implementation Conventions
 
@@ -59,7 +59,7 @@ The structure is a **proposal**, not pre-existing directories. Simplify when act
 - Use Pi TUI tools to measure Unicode columns, handle styles, keyboard, scroll, and mouse; do not compute width as `string.length`.
 - Cancellable async I/O when possible; configurable file, memory, depth, and time limits.
 - English names for code/commands/API; project documentation and reports in English.
-- Follow Pi's slash command convention. `/diff` is the explorer's sole main command and `F6` remains as shortcut; `/diff-settings` manages preferences. Register `/diff` **only if it does not collide** with another extension; report the collision without silencing or overwriting external commands. M3.5 must remove `/iteration-diff` from registration, without creating additional aliases.
+- Follow Pi's slash command convention. `/diff` is the explorer's sole main command; `F6` opens or focuses, `F7` toggles when free, and `/diff-settings` manages preferences. Register `/diff` **only if it does not collide** with another extension; report the collision without silencing or overwriting external commands. M3.5 must remove `/iteration-diff` from registration, without creating additional aliases.
 - Do not rely on extension, name, tool stdout, or heuristics as a guarantee of file authorship.
 - Render and capture must degrade safely under errors. Restore root/editor/focus and release resources.
 - Feedback application: build a compact block with `path`, `side`, `line range`, `excerpt`, `intent`, and comment. Preserve previous text and draft order; do not auto-send and do not edit code directly.

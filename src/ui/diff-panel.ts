@@ -41,6 +41,7 @@ const HELP_LINES: readonly string[] = [
   "Window",
   "  Ctrl+←/→  < / >            Resize dock",
   "  Esc / Tab / q              Editor / close dock",
+  "  F6 / F7                    Open or focus / toggle diff",
   "  H / F1                     Toggle this shortcuts help",
 ];
 
@@ -1445,7 +1446,7 @@ export class DiffPanel extends VStack implements Component, Focusable {
     const panStr = panX > 0 ? ` [pan +${panX}]` : "";
     const escHint = this.preferences.maximized ? "Esc: close" : "Esc: editor";
     let text: string;
-    if (width < 50) {
+    if (width < 60) {
       text = `▏ Enter: expand${panStr} · a: append · ${escHint}`;
     } else if (width < 75) {
       text = `▏ Enter: expand${panStr} · a: append · ↑↓: navigate · ${escHint}`;
@@ -1454,6 +1455,7 @@ export class DiffPanel extends VStack implements Component, Focusable {
     }
     // Optional hints are appended only when they fit, so an existing hint is never
     // lengthened into truncation on a narrow dock. All keys still work there.
+    text = this.appendFooterHint(text, " · F7: toggle", width);
     text = this.appendFooterHint(this.appendFooterHint(text, " · c: copy", width), " · C: copy diff", width);
     if (this.actions.loadGitStatus) text = this.appendFooterHint(text, " · g: git", width);
     if (this.actions.cycleSource) text = this.appendFooterHint(text, " · s: source", width);

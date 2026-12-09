@@ -27,7 +27,7 @@ Add `-l` for a project-local installation.
 
 | Action | Command / Key |
 |---|---|
-| Open / close diff | `/diff` |
+| Open / close diff | `/diff` or `F7` |
 | Open / focus diff | `F6` |
 | Configure preferences | `/diff-settings` |
 | Navigate / jump file or hunk | `↑` / `↓` · `[` / `]` · `{` / `}` |
@@ -44,7 +44,9 @@ Add `-l` for a project-local installation.
 | Copy selection / whole diff | `c` / `C` |
 | Pan horizontally / resize dock | `←` / `→` (`h`/`l`) · `Ctrl+←` / `Ctrl+→` |
 | Toggle details / inspect line / help | `d` · `i` · `H` (`F1`) |
-| Return to editor / close | `Esc` · `q` |
+| Return to editor / close | `Tab` or `Esc` · `q` |
+
+`F7` toggles the dock (or its narrow modal) from either the editor or the diff without changing the draft or cursor. `F6` still opens or focuses the diff without closing it. If Pi or another extension already uses `F7`, the existing binding takes precedence; use `/diff` or `F6` instead.
 
 ## Configuration
 
