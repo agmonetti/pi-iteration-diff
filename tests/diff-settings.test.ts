@@ -192,7 +192,7 @@ test("DiffSettingsComponent: mouse click selects items and toggles / edits", () 
   assert.equal(comp.currentSettings.lineNumbers, false);
 });
 
-test("showDiffSettings: renders inline without overlay option and handles close", async () => {
+test("showDiffSettings uses a native overlay so Pi does not restore the draft via setText", async () => {
   let customOptions: Record<string, unknown> | undefined;
   let customComponent: Component | undefined;
   const theme = { fg: (_r: string, t: string) => t, bg: (_r: string, t: string) => t, bold: (t: string) => t } as unknown as Theme;
@@ -209,8 +209,7 @@ test("showDiffSettings: renders inline without overlay option and handles close"
   } as unknown as ExtensionContext;
 
   await showDiffSettings(ctx, DEFAULT_SETTINGS, () => {});
-  // Crucial check: overlay must NOT be true (inline native rendering)
-  assert.equal(customOptions?.overlay, undefined);
+  assert.equal(customOptions?.overlay, true);
   assert.ok(customComponent instanceof DiffSettingsComponent);
   const lines = customComponent.render(80);
   assert.ok(lines.some(l => l.includes("Diff Settings")));

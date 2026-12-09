@@ -8,6 +8,7 @@ import {
   type TuiMouseEvent,
   type TuiMouseEventResult,
 } from "@earendil-works/pi-tui";
+import { KeymapMenu, type KeymapSettings } from "./keymap-settings.js";
 
 export interface DiffSettings {
   dockWidth: number;
@@ -85,6 +86,7 @@ export class DiffSettingsComponent implements Component {
   private selectedIndex = 0;
   private isEditingDockWidth = false;
   private dockWidthBeforeEdit: number;
+  private keymapMenu?: KeymapMenu;
 
   constructor(
     private readonly tui: TUI,
@@ -92,18 +94,22 @@ export class DiffSettingsComponent implements Component {
     initialSettings: DiffSettings,
     private readonly onChange: (settings: DiffSettings) => void,
     private readonly onClose: () => void,
+    private readonly keymaps?: KeymapSettings,
   ) {
     this.settings = { ...initialSettings };
     this.dockWidthBeforeEdit = initialSettings.dockWidth;
   }
 
+  get capturesKey(): boolean { return this.keymapMenu?.capturesKey ?? false; }
   get isEditing(): boolean { return this.isEditingDockWidth; }
+  private get rowCount(): number { return SETTING_ITEMS.length + (this.keymaps ? 1 : 0); }
   get currentSelectedIndex(): number { return this.selectedIndex; }
   get currentSettings(): DiffSettings { return { ...this.settings }; }
 
   invalidate(): void {}
 
   render(width: number): string[] {
+    if (this.keymapMenu) return this.keymapMenu.render(width, this.tui.terminal.rows);
     const lines: string[] = [];
     const maxLabelWidth = 27;
 
@@ -158,6 +164,7 @@ export class DiffSettingsComponent implements Component {
       lines.push(truncateToWidth(`${prefix}${labelStr}  ${valueStr}`, width));
     }
 
+    if (this.keymaps) lines.push(truncateToWidth(`${this.selectedIndex === SETTING_ITEMS.length ? "→ " : "  "}Keybindings  ›`, width));
     lines.push("");
     if (this.isEditingDockWidth) {
       lines.push(truncateToWidth(this.theme.fg("dim", "  ←/→: adjust (30%–60%) · Enter: confirm · Esc: cancel"), width));
@@ -169,6 +176,11 @@ export class DiffSettingsComponent implements Component {
   }
 
   handleInput(data: string): void {
+    if (this.keymapMenu) {
+      this.keymapMenu.handleInput(data);
+      this.tui.requestRender();
+      return;
+    }
     const kb = getKeybindings();
 
     if (this.isEditingDockWidth) {
@@ -214,18 +226,23 @@ export class DiffSettingsComponent implements Component {
     }
 
     if (kb.matches(data, "tui.select.up") || matchesKey(data, "up") || data === "k") {
-      this.selectedIndex = this.selectedIndex === 0 ? SETTING_ITEMS.length - 1 : this.selectedIndex - 1;
+      this.selectedIndex = this.selectedIndex === 0 ? this.rowCount - 1 : this.selectedIndex - 1;
       this.tui.requestRender();
       return;
     }
 
     if (kb.matches(data, "tui.select.down") || matchesKey(data, "down") || data === "j") {
-      this.selectedIndex = this.selectedIndex === SETTING_ITEMS.length - 1 ? 0 : this.selectedIndex + 1;
+      this.selectedIndex = this.selectedIndex === this.rowCount - 1 ? 0 : this.selectedIndex + 1;
       this.tui.requestRender();
       return;
     }
 
     if (kb.matches(data, "tui.select.confirm") || matchesKey(data, "enter") || data === " ") {
+      if (this.keymaps && this.selectedIndex === SETTING_ITEMS.length) {
+        this.keymapMenu = new KeymapMenu(this.keymaps, () => { this.keymapMenu = undefined; });
+        this.tui.requestRender();
+        return;
+      }
       if (this.selectedIndex === 0) {
         this.isEditingDockWidth = true;
         this.dockWidthBeforeEdit = this.settings.dockWidth;
@@ -357,17 +374,18 @@ export class DiffSettingsComponent implements Component {
   }
 
   private toggleBoolean(): void {
-    const { id } = SETTING_ITEMS[this.selectedIndex]!;
-    if (id === "dockWidth" || id === "filePaths") return;
+    const id = SETTING_ITEMS[this.selectedIndex]?.id;
+    if (!id || id === "dockWidth" || id === "filePaths") return;
     this.settings = { ...this.settings, [id]: !this.settings[id] };
     this.onChange(this.settings);
     this.tui.requestRender();
   }
 
   handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+    if (this.keymapMenu) return { handled: true };
     if (event.type === "click" && event.button === "left") {
       const itemIndex = event.y - 2;
-      if (itemIndex >= 0 && itemIndex < SETTING_ITEMS.length) {
+      if (itemIndex >= 0 && itemIndex < this.rowCount) {
         if (this.isEditingDockWidth && itemIndex !== 0) {
           this.isEditingDockWidth = false;
         }
@@ -392,12 +410,13 @@ export async function showDiffSettings(
   ctx: ExtensionContext,
   settings: DiffSettings,
   change: (settings: DiffSettings) => void,
+  keymaps?: KeymapSettings,
 ): Promise<void> {
   if (ctx.mode !== "tui") {
     ctx.ui.notify("Diff settings require Pi TUI", "warning");
     return;
   }
   await ctx.ui.custom<void>((tui, theme, _keys, done) => {
-    return new DiffSettingsComponent(tui, theme, settings, change, () => done());
-  });
+    return new DiffSettingsComponent(tui, theme, settings, change, () => done(), keymaps);
+  }, { overlay: true });
 }

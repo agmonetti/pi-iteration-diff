@@ -115,6 +115,12 @@ Pi 1.4.0 and 1.8.0 dispatch registered extension shortcuts in the editor, not in
 
 The fallback uses a Pi `custom` overlay: closing an inline `custom` view calls Pi's `setText(savedText)`, moving the cursor and potentially discarding feedback appended during the view. The overlay leaves the native editor in place and lets Pi handle focus restoration.
 
+### User keymap (issue #7, 2026-12-09)
+
+Both global actions use the collision-aware adapter; neither is separately registered in Pi's `/hotkeys`. The panel uses the saved action map immediately, while the global dispatch table is fixed until reload. During key capture the settings overlay owns input; it does not replace the native draft. Pi 1.4.0/1.8.0 register fullscreen viewport input before public listeners, so `layout-adapter.ts` delegates keyboard handling directly to focused key capture and remapped panel actions where necessary. It restores Pi's hook on shutdown and leaves mouse events and the editor untouched.
+
+Keybindings are a separate, size-bounded file in the trusted Pi agent directory. Reads reject non-regular files, check file and directory identity and use `O_NOFOLLOW` where available. Writes use an exclusive temporary file and rename; `0600` is a POSIX mode, not a Windows ACL guarantee. Unverifiable identity falls back to defaults rather than reading the file. This does not claim an adversarial ABA guarantee. Terminal interception, physical layouts and native Windows modifier behavior still require actual terminal tests.
+
 ## 7. Herdr: How It Actually Fits
 
 **Confirmed by official documentation:**

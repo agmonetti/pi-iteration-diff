@@ -1,10 +1,11 @@
 import {
-  matchesKey, ScrollView, sliceByColumn, stripTerminalSequences, truncateToWidth, visibleWidth, VStack,
+  decodeKittyPrintable, getKeybindings, matchesKey, ScrollView, sliceByColumn, stripTerminalSequences, truncateToWidth, visibleWidth, VStack,
   type Component, type Focusable, type TuiMouseEvent, type TuiMouseEventResult,
 } from "@earendil-works/pi-tui";
 import { diffSectionTitle, type DiffFile, type DiffRow, type IterationView } from "../diffs/iteration-diff.js";
 import { ReviewQueue, type FeedbackIntent } from "../review/feedback.js";
 import type { GitFileStatus } from "../snapshots/git-ops.js";
+import { DEFAULT_KEYMAP, formatKey, keyLabel, resolveAction, type ActionId, type Keymap } from "./keymap.js";
 
 const MAX_FILES = 2_000;
 const MAX_FILE_ROWS = 25_000;
@@ -14,35 +15,24 @@ const MAX_TEXT_LENGTH = 16_384;
 /** Bound for whole-diff clipboard export; real iterations cap well below this. */
 const MAX_COPY_ROWS = 100_000;
 
-const HELP_LINES: readonly string[] = [
-  "DIFF SHORTCUTS  (H / F1 / Esc to close)",
-  "",
-  "Navigation",
-  "  ↑/↓  PgUp/PgDn  Home/End   Move cursor & scroll",
-  "  [/]  {/}                   Next/prev file · hunk",
-  "  Enter / Click              Expand file · select hunk",
-  "  ←/→  h/l  0                Horizontal pan · reset",
-  "  /  n/N  Esc                Search · next/prev · clear",
-  "",
-  "Views & Tools",
-  "  v                          Side-by-side / unified",
-  "  z / Z                      Fold hunk / all hunks",
-  "  g                          Toggle Git status badges",
-  "  s                          Cycle source (Last/HEAD/History)",
-  "  o                          Open file:line in $EDITOR",
-  "  d / i                      Toggle details / inspect line",
-  "",
-  "Review & Export",
-  "  Shift+↑/↓ / Drag           Select line range",
-  "  f / ? / m / X              Stage FIX · DISCUSS · note · clear",
-  "  a                          Append staged/selection to prompt",
-  "  c / C                      Copy selection / whole diff",
-  "",
-  "Window",
-  "  Ctrl+←/→  < / >            Resize dock",
-  "  Esc / Tab / q              Editor / close dock",
-  "  F6 / F7                    Open or focus / toggle diff",
-  "  H / F1                     Toggle this shortcuts help",
+const HELP: readonly (string | readonly [string, ...ActionId[]])[] = [
+  "DIFF SHORTCUTS", "", "Navigation",
+  ["Move cursor & scroll", "nav.up", "nav.down", "nav.pageUp", "nav.pageDown", "nav.home", "nav.end"],
+  ["Previous/next file · hunk", "nav.prevFile", "nav.nextFile", "nav.prevHunk", "nav.nextHunk"],
+  ["Expand file · select hunk", "nav.activate"], ["Horizontal pan", "nav.left", "nav.right"],
+  ["Search · next/prev · clear", "panel.search", "search.next", "search.prev", "search.cancel"],
+  ["Search input: confirm / erase", "search.confirm", "search.backspace"],
+  "", "Views & Tools",
+  ["Side-by-side / unified", "panel.sideBySide"], ["Fold hunk / all hunks", "panel.foldHunk", "panel.foldAll"],
+  ["Toggle Git status badges", "panel.gitStatus"], ["Cycle source", "panel.cycleSource"],
+  ["Open file:line in $EDITOR", "panel.openEditor"], ["Toggle details / inspect line", "panel.toggleDetails", "panel.inspect"],
+  "", "Review & Export",
+  ["Select line range (or drag)", "nav.selectUp", "nav.selectDown"],
+  ["Stage FIX · DISCUSS · note · clear", "panel.fix", "panel.discuss", "panel.comment", "panel.clearStaged"],
+  ["Append staged/selection to prompt", "panel.append"], ["Copy selection / whole diff", "panel.copySelection", "panel.copyAll"],
+  "", "Window",
+  ["Resize dock", "nav.resizeLeft", "nav.resizeRight"], ["Editor / close dock", "panel.editor", "panel.close"],
+  ["Open or focus / toggle diff", "global.open", "global.toggle"], ["Toggle this shortcuts help", "panel.help"],
 ];
 
 /** Column range of one wrapped segment within a row's original text. */
@@ -167,7 +157,7 @@ interface PanelMouseDispatch extends TuiMouseEventResult {
   target: { component: Component; originX: number; originY: number; width: number; height: number };
 }
 
-export function localizeNotice(text: string): string {
+export function localizeNotice(text: string, keys: Keymap = DEFAULT_KEYMAP): string {
   if (text.startsWith("Diff neto entre snapshots") || text.startsWith("Net diff between")) {
     return "Net diff between window snapshots; does not prove authorship or retain intermediate writes.";
   }
@@ -236,7 +226,8 @@ export function localizeNotice(text: string): string {
     return text.replace("Captura no disponible:", "Capture unavailable:");
   }
   if (text.startsWith("No hay una captura de iteración disponible.")) {
-    return "No iteration capture available yet. Press s for Current (HEAD).";
+    const cycle = keys["panel.cycleSource"][0];
+    return `No iteration capture available yet.${cycle ? ` Press ${formatKey(cycle)} for Current (HEAD).` : ""}`;
   }
   if (text.startsWith("Captura invalidada por cambio de sesión o raíz.")) {
     return "Capture invalidated by session or root change.";
@@ -377,7 +368,8 @@ export class DiffPanel extends VStack implements Component, Focusable {
   private isDraggingSelection = false;
   private resizingSeparator = false;
 
-  constructor(private readonly actions: Actions, preferences?: Partial<DiffPanelPreferences>) {
+  constructor(private readonly actions: Actions, preferences?: Partial<DiffPanelPreferences>,
+      private keymap: Keymap = DEFAULT_KEYMAP) {
     super();
     this.preferences = {
       lineNumbers: preferences?.lineNumbers ?? DEFAULT_DIFF_PREFERENCES.lineNumbers,
@@ -398,6 +390,20 @@ export class DiffPanel extends VStack implements Component, Focusable {
 
   getPreferences(): Readonly<DiffPanelPreferences> {
     return { ...this.preferences };
+  }
+
+  setKeymap(keymap: Keymap): void {
+    this.keymap = keymap;
+    const emptyNotice = this.diffEntries.find(entry => entry.kind === "notice" && entry.text.startsWith("No iteration capture available yet."));
+    if (emptyNotice?.kind === "notice") emptyNotice.text = localizeNotice("No hay una captura de iteración disponible.", keymap);
+    this.invalidate();
+    this.actions.render();
+  }
+
+  prefersKey(data: string): boolean {
+    const piKeys = getKeybindings();
+    return resolveAction(this.keymap, data, this.searchMode ? "search" : "panel") !== undefined ||
+      piKeys.matches(data, "tui.altScreen.pageUp") || piKeys.matches(data, "tui.altScreen.pageDown");
   }
 
   setPreferences(preferences: Partial<DiffPanelPreferences>): void {
@@ -635,7 +641,7 @@ export class DiffPanel extends VStack implements Component, Focusable {
           continue;
         }
       }
-      entries.push({ kind: "notice", text: localizeNotice(text) });
+      entries.push({ kind: "notice", text: localizeNotice(text, this.keymap) });
     }
     if (this.showDetails && this.view.notices.length > MAX_NOTICES) {
       entries.push({ kind: "notice", text: "Additional notices omitted due to view limit." });
@@ -833,7 +839,8 @@ export class DiffPanel extends VStack implements Component, Focusable {
   }
 
   private handleSearchInput(data: string): void {
-    if (matchesKey(data, "escape")) {
+    const action = resolveAction(this.keymap, data, "search");
+    if (action === "search.cancel" || matchesKey(data, "escape")) {
       this.searchMode = false;
       this.searchQuery = "";
       this.searchMatches = [];
@@ -841,7 +848,7 @@ export class DiffPanel extends VStack implements Component, Focusable {
       this.actions.render();
       return;
     }
-    if (matchesKey(data, "enter")) {
+    if (action === "search.confirm") {
       this.searchMode = false;
       if (this.searchMatches.length === 0 && this.searchQuery.trim()) {
         this.actions.notify?.(`No matches for /${this.searchQuery}`, "warning");
@@ -849,7 +856,7 @@ export class DiffPanel extends VStack implements Component, Focusable {
       this.actions.render();
       return;
     }
-    if (matchesKey(data, "backspace") || data === "\x7f" || data === "\b") {
+    if (action === "search.backspace") {
       const chars = [...this.searchQuery];
       chars.pop();
       this.searchQuery = chars.join("");
@@ -857,8 +864,9 @@ export class DiffPanel extends VStack implements Component, Focusable {
       this.actions.render();
       return;
     }
-    if (!data.startsWith("\x1b") && data.length > 0 && (data.codePointAt(0) ?? 0) >= 0x20) {
-      this.searchQuery += data;
+    const printable = data.startsWith("\x1b") ? decodeKittyPrintable(data) : safeText(data);
+    if (printable) {
+      this.searchQuery += printable;
       this.recomputeSearchMatches(true);
       this.actions.render();
     }
@@ -905,7 +913,7 @@ export class DiffPanel extends VStack implements Component, Focusable {
 
   /** Display rows the body should present (help lines when help is active, else wrapped logical entries). */
   private rowTotal(): number {
-    if (this.showHelp) return HELP_LINES.length;
+    if (this.showHelp) return HELP.length;
     return this.displayRows.length === this.diffEntries.length ? this.displayTotal : this.diffEntries.length;
   }
 
@@ -1390,15 +1398,20 @@ export class DiffPanel extends VStack implements Component, Focusable {
     this.actions.render();
   }
 
+  private hint(id: ActionId, text: string): string {
+    const key = this.keymap[id][0];
+    return key ? ` · ${formatKey(key)}: ${text}` : "";
+  }
+
   private footer(width: number): string {
     if (this.showHelp) {
-      return this.actions.style("accent", truncateToWidth("▏ Help · ↑↓: scroll · H/F1/Esc: back to diff", width, "…"));
+      return this.actions.style("accent", truncateToWidth(`▏ Help${this.hint("nav.down", "scroll")}${this.hint("panel.help", "back to diff")}`, width, "…"));
     }
     if (this.searchMode) {
       const matchInfo = this.searchMatches.length > 0
         ? `${this.searchMatchIndex + 1}/${this.searchMatches.length}`
         : (this.searchQuery ? "0 matches" : "type to search");
-      const text = `▏ /${safeText(this.searchQuery)}█ (${matchInfo}) · Enter: jump · Esc: cancel`;
+      const text = `▏ /${safeText(this.searchQuery)}█ (${matchInfo})${this.hint("search.confirm", "jump")}${this.hint("search.cancel", "cancel")}`;
       return this.actions.style("accent", truncateToWidth(text, width, "…"));
     }
     const active = this.diffEntries[this.cursor];
@@ -1408,7 +1421,8 @@ export class DiffPanel extends VStack implements Component, Focusable {
       else if (active.kind === "row" || active.kind === "hunk") detail = active.row.text;
       else if (active.kind === "sbs_row") detail = `${active.left?.text ?? ""} │ ${active.right?.text ?? ""}`;
       else detail = active.text;
-      const text = truncateToWidth(`▏ i: ${safeText(detail)}`, width, "…");
+      const key = this.keymap["panel.inspect"][0];
+      const text = truncateToWidth(`▏ ${key ? `${formatKey(key)}: ` : ""}${safeText(detail)}`, width, "…");
       return this.actions.style("accent", text);
     }
 
@@ -1420,16 +1434,16 @@ export class DiffPanel extends VStack implements Component, Focusable {
       const lineWord = count === 1 ? "line" : "lines";
       const short = width < 55;
       const base = short
-        ? `▏ ${count} ${lineWord} selected · a: append`
-        : `▏ Sel: ${summary} · a: append to editor`;
-      let hints = this.appendFooterHint(this.appendFooterHint(base, " · c: copy", width), " · C: copy diff", width);
-      hints = this.appendFooterHint(this.appendFooterHint(hints, " · f: FIX", width), " · ?: DISCUSS", width);
+        ? `▏ ${count} ${lineWord} selected${this.hint("panel.append", "append")}`
+        : `▏ Sel: ${summary}${this.hint("panel.append", "append to editor")}`;
+      let hints = this.appendFooterHint(this.appendFooterHint(base, this.hint("panel.copySelection", "copy"), width), this.hint("panel.copyAll", "copy diff"), width);
+      hints = this.appendFooterHint(this.appendFooterHint(hints, this.hint("panel.fix", "FIX"), width), this.hint("panel.discuss", "DISCUSS"), width);
       return this.actions.style("accent", truncateToWidth(hints, width, "…"));
     }
 
     if (this.reviewQueue.count > 0) {
-      const stagedBase = `▏ ${this.reviewQueue.summary()} · a: append · X: clear`;
-      const stagedWithComment = this.appendFooterHint(stagedBase, " · m: comment", width);
+      const stagedBase = `▏ ${this.reviewQueue.summary()}${this.hint("panel.append", "append")}${this.hint("panel.clearStaged", "clear")}`;
+      const stagedWithComment = this.appendFooterHint(stagedBase, this.hint("panel.comment", "comment"), width);
       return this.actions.style("accent", truncateToWidth(stagedWithComment, width, "…"));
     }
 
@@ -1437,29 +1451,26 @@ export class DiffPanel extends VStack implements Component, Focusable {
       const matchInfo = this.searchMatches.length > 0
         ? `${this.searchMatchIndex + 1}/${this.searchMatches.length}`
         : "0 matches";
-      const text = `▏ /${safeText(this.searchQuery)} (${matchInfo}) · n/N: next/prev · Esc: clear`;
+      const text = `▏ /${safeText(this.searchQuery)} (${matchInfo})${this.hint("search.next", "next")}${this.hint("search.prev", "prev")}${this.hint("search.cancel", "clear")}`;
       return this.actions.style("accent", truncateToWidth(text, width, "…"));
     }
 
     const path = active && "file" in active ? active.file?.path : undefined;
     const panX = path && !this.preferences.wrapLines ? this.fileOffset(path, width) : 0;
     const panStr = panX > 0 ? ` [pan +${panX}]` : "";
-    const escHint = this.preferences.maximized ? "Esc: close" : "Esc: editor";
-    let text: string;
-    if (width < 60) {
-      text = `▏ Enter: expand${panStr} · a: append · ${escHint}`;
-    } else if (width < 75) {
-      text = `▏ Enter: expand${panStr} · a: append · ↑↓: navigate · ${escHint}`;
-    } else {
-      text = `▏ Enter: expand${panStr} · a: append · ↑↓: navigate · ${escHint} · d: details`;
-    }
-    // Optional hints are appended only when they fit, so an existing hint is never
-    // lengthened into truncation on a narrow dock. All keys still work there.
-    text = this.appendFooterHint(text, " · F7: toggle", width);
-    text = this.appendFooterHint(this.appendFooterHint(text, " · c: copy", width), " · C: copy diff", width);
-    if (this.actions.loadGitStatus) text = this.appendFooterHint(text, " · g: git", width);
-    if (this.actions.cycleSource) text = this.appendFooterHint(text, " · s: source", width);
-    text = this.appendFooterHint(text, " · H: help", width);
+    const editor = this.keymap["panel.editor"].includes("escape") ? "escape" : this.keymap["panel.editor"][0];
+    const direction = [this.keymap["nav.up"][0], this.keymap["nav.down"][0]].map(key => key ? formatKey(key) : "").join("");
+    const activate = this.keymap["nav.activate"][0];
+    let text = `▏ ${activate ? `${formatKey(activate)}: expand` : "Diff"}${panStr}${this.hint("panel.append", "append")}`;
+    if (width >= 60 && direction) text += ` · ${direction}: navigate`;
+    if (editor) text += ` · ${formatKey(editor)}: ${this.preferences.maximized && editor === "escape" ? "close" : "editor"}`;
+    else text += this.hint("panel.close", "close") || " · Esc: exit";
+    if (width >= 75) text += this.hint("panel.toggleDetails", "details");
+    text = this.appendFooterHint(text, this.hint("global.toggle", "toggle"), width);
+    text = this.appendFooterHint(this.appendFooterHint(text, this.hint("panel.copySelection", "copy"), width), this.hint("panel.copyAll", "copy diff"), width);
+    if (this.actions.loadGitStatus) text = this.appendFooterHint(text, this.hint("panel.gitStatus", "git"), width);
+    if (this.actions.cycleSource) text = this.appendFooterHint(text, this.hint("panel.cycleSource", "source"), width);
+    text = this.appendFooterHint(text, this.hint("panel.help", "help"), width);
     return this.actions.style("muted", truncateToWidth(text, width, "…"));
   }
 
@@ -1470,7 +1481,8 @@ export class DiffPanel extends VStack implements Component, Focusable {
   /** Map a display row to its logical entry and render the right segment. */
   private displayLine(row: number, width: number): string {
     if (this.showHelp) {
-      const raw = HELP_LINES[row] ?? "";
+      const item = HELP[row] ?? "";
+      const raw = typeof item === "string" ? item : `  ${item.slice(1).map(id => keyLabel(this.keymap, id as ActionId) || "Unbound").join(" · ")}  ${item[0]}`;
       const border = this.actions.style("border", "▏");
       const isSection = raw.length > 0 && !raw.startsWith(" ");
       const styled = isSection ? this.actions.style("accent", this.actions.style("bold", raw)) : this.actions.style("text", raw);
@@ -1884,20 +1896,22 @@ export class DiffPanel extends VStack implements Component, Focusable {
   }
 
   handleInput(data: string): void {
-    const isHelpKey = data === "H" || matchesKey(data, "f1") || data === "\x1bOP" || data === "\x1b[11~";
+    const action = resolveAction(this.keymap, data, "panel");
+    const escape = matchesKey(data, "escape");
+    const emergency = escape && !action;
     if (this.showHelp) {
-      if (isHelpKey || matchesKey(data, "escape") || data === "q") {
+      if (action === "panel.help" || action === "panel.close" || emergency || (action === "panel.editor" && escape)) {
         this.toggleHelp();
-      } else if (matchesKey(data, "down")) {
+      } else if (action === "nav.down") {
         this.body.scrollBy(1);
         this.actions.render();
-      } else if (matchesKey(data, "up")) {
+      } else if (action === "nav.up") {
         this.body.scrollBy(-1);
         this.actions.render();
-      } else if (matchesKey(data, "pageDown")) {
+      } else if (action === "nav.pageDown") {
         this.body.scrollBy(Math.max(1, this.body.viewportHeight - 1));
         this.actions.render();
-      } else if (matchesKey(data, "pageUp")) {
+      } else if (action === "nav.pageUp") {
         this.body.scrollBy(-Math.max(1, this.body.viewportHeight - 1));
         this.actions.render();
       }
@@ -1909,8 +1923,8 @@ export class DiffPanel extends VStack implements Component, Focusable {
       return;
     }
 
-    if (isHelpKey) { this.toggleHelp(); return; }
-    if (data === "/") {
+    if (action === "panel.help") { this.toggleHelp(); return; }
+    if (action === "panel.search") {
       this.searchMode = true;
       this.searchQuery = "";
       this.searchMatches = [];
@@ -1918,121 +1932,106 @@ export class DiffPanel extends VStack implements Component, Focusable {
       this.actions.render();
       return;
     }
-    if (data === "n" && this.searchQuery) { this.jumpSearchMatch(1); return; }
-    if (data === "N" && this.searchQuery) { this.jumpSearchMatch(-1); return; }
+    if (action === "search.next" && this.searchQuery) { this.jumpSearchMatch(1); return; }
+    if (action === "search.prev" && this.searchQuery) { this.jumpSearchMatch(-1); return; }
 
-    if (matchesKey(data, "escape")) {
-      if (this.searchQuery) {
-        this.searchQuery = "";
-        this.searchMatches = [];
-        this.searchMatchIndex = -1;
-        this.actions.render();
-        return;
-      }
-      // Maximized is a fullscreen mode: Esc dismisses the dock entirely, so the
-      // editor is never left focused behind a hidden or narrowed panel.
-      if (this.preferences.maximized) { this.actions.close(); return; }
-      this.actions.editor();
+    if (this.searchQuery && (!action || (action === "panel.editor" && escape)) && resolveAction(this.keymap, data, "search") === "search.cancel") {
+      this.searchQuery = "";
+      this.searchMatches = [];
+      this.searchMatchIndex = -1;
+      this.actions.render();
       return;
     }
-    if (matchesKey(data, "tab")) { this.actions.editor(); return; }
-    if (data === "q") { this.actions.close(); return; }
-    if (data === "d") { this.showDetails = !this.showDetails; this.rebuild(); this.actions.render(); return; }
-    if (data === "i") { this.inspecting = !this.inspecting; this.actions.render(); return; }
-    if (data === "a") { this.transferContext(); return; }
-    if (data === "f") { this.stageSelection("fix"); return; }
-    if (data === "?") { this.stageSelection("discuss"); return; }
-    if (data === "m") { this.commentFeedback(); return; }
-    if (data === "X") { this.clearStaged(); return; }
-    if (data === "g") { this.toggleGitStatus(); return; }
-    if (data === "s") { this.actions.cycleSource?.(); return; }
-    if (data === "v") {
+    if (action === "panel.close" || emergency || (action === "panel.editor" && escape && this.preferences.maximized)) {
+      this.actions.close(); return;
+    }
+    if (action === "panel.editor") { this.actions.editor(); return; }
+    if (action === "panel.toggleDetails") { this.showDetails = !this.showDetails; this.rebuild(); this.actions.render(); return; }
+    if (action === "panel.inspect") { this.inspecting = !this.inspecting; this.actions.render(); return; }
+    if (action === "panel.append") { this.transferContext(); return; }
+    if (action === "panel.fix") { this.stageSelection("fix"); return; }
+    if (action === "panel.discuss") { this.stageSelection("discuss"); return; }
+    if (action === "panel.comment") { this.commentFeedback(); return; }
+    if (action === "panel.clearStaged") { this.clearStaged(); return; }
+    if (action === "panel.gitStatus") { this.toggleGitStatus(); return; }
+    if (action === "panel.cycleSource") { this.actions.cycleSource?.(); return; }
+    if (action === "panel.sideBySide") {
       this.preferences = { ...this.preferences, sideBySide: !this.preferences.sideBySide };
       this.rebuild();
       this.invalidate();
       this.actions.render();
       return;
     }
-    if (data === "z") { this.toggleHunkCollapse(); return; }
-    if (data === "Z") { this.toggleAllHunksInFile(); return; }
-    if (data === "o") { this.openCursorInEditor(); return; }
-    if (data === "c") { this.copySelection(); return; }
-    if (data === "C") { this.copyWholeDiff(); return; }
+    if (action === "panel.foldHunk") { this.toggleHunkCollapse(); return; }
+    if (action === "panel.foldAll") { this.toggleAllHunksInFile(); return; }
+    if (action === "panel.openEditor") { this.openCursorInEditor(); return; }
+    if (action === "panel.copySelection") { this.copySelection(); return; }
+    if (action === "panel.copyAll") { this.copyWholeDiff(); return; }
 
-    // Resize dock shortcuts: < / > or Ctrl+Left / Ctrl+Right
-    if (data === "<" || data === "," || data === "\x1b[1;5D") {
+    if (action === "nav.resizeLeft") {
       this.actions.resize?.(-4);
       return;
     }
-    if (data === ">" || data === "." || data === "\x1b[1;5C") {
+    if (action === "nav.resizeRight") {
       this.actions.resize?.(4);
       return;
     }
 
-    // Shift + Up / Shift + Down for range selection
-    if (data === "\x1b[1;2A" || matchesKey(data, "shift+up")) {
+    if (action === "nav.selectUp" || action === "nav.selectDown") {
       if (this.selectionAnchor === null) this.selectionAnchor = this.cursor;
-      this.moveCursor(-1, false);
-      this.selectionFocus = this.cursor;
-      this.reveal();
-      this.actions.render();
-      return;
-    }
-    if (data === "\x1b[1;2B" || matchesKey(data, "shift+down")) {
-      if (this.selectionAnchor === null) this.selectionAnchor = this.cursor;
-      this.moveCursor(1, false);
+      this.moveCursor(action === "nav.selectUp" ? -1 : 1, false);
       this.selectionFocus = this.cursor;
       this.reveal();
       this.actions.render();
       return;
     }
 
-    if (matchesKey(data, "enter")) this.toggle();
-    else if (matchesKey(data, "down")) {
+    if (action === "nav.activate") this.toggle();
+    else if (action === "nav.down") {
       if (this.hasSelection()) this.clearSelection();
       this.moveCursor(1);
     }
-    else if (matchesKey(data, "up")) {
+    else if (action === "nav.up") {
       if (this.hasSelection()) this.clearSelection();
       this.moveCursor(-1);
     }
-    else if (matchesKey(data, "right") || data === "l") { this.panFile(8); return; }
-    else if (matchesKey(data, "left") || data === "h") { this.panFile(-8); return; }
-    else if (matchesKey(data, "pageDown")) {
+    else if (action === "nav.right") { this.panFile(8); return; }
+    else if (action === "nav.left") { this.panFile(-8); return; }
+    else if (action === "nav.pageDown") {
       if (this.hasSelection()) this.clearSelection();
       // Advance one viewport of display rows, landing on the owning logical entry.
       const rows = Math.max(1, this.body.viewportHeight - 1);
       const target = this.entryAtRow((this.rowStart[this.cursor] ?? this.cursor) + rows);
       this.cursor = target >= 0 ? target : this.diffEntries.length - 1;
     }
-    else if (matchesKey(data, "pageUp")) {
+    else if (action === "nav.pageUp") {
       if (this.hasSelection()) this.clearSelection();
       const rows = Math.max(1, this.body.viewportHeight - 1);
       const target = this.entryAtRow((this.rowStart[this.cursor] ?? this.cursor) - rows);
       this.cursor = target >= 0 ? target : 0;
     }
-    else if (matchesKey(data, "home") || data === "0") {
+    else if (action === "nav.home") {
       if (this.hasSelection()) this.clearSelection();
       const active = this.diffEntries[this.cursor];
       if (active && "file" in active && active.file) this.offsets.delete(active.file.path);
       this.cursor = 0;
     }
-    else if (matchesKey(data, "end")) {
+    else if (action === "nav.end") {
       if (this.hasSelection()) this.clearSelection();
       this.cursor = this.diffEntries.length - 1;
     }
-    else if (data === "]" || data === "[") {
+    else if (action === "nav.nextFile" || action === "nav.prevFile") {
       if (this.hasSelection()) this.clearSelection();
-      this.jump(data === "]" ? 1 : -1, "file");
+      this.jump(action === "nav.nextFile" ? 1 : -1, "file");
     }
-    else if (data === "}" || data === "{") {
+    else if (action === "nav.nextHunk" || action === "nav.prevHunk") {
       if (this.hasSelection()) this.clearSelection();
-      this.jump(data === "}" ? 1 : -1, "hunk");
+      this.jump(action === "nav.nextHunk" ? 1 : -1, "hunk");
     }
     else return;
 
     this.cursor = Math.max(0, Math.min(this.diffEntries.length - 1, this.cursor));
-    if (this.diffEntries[this.cursor]?.kind === "section") this.normalizeCursor(matchesKey(data, "pageUp") ? -1 : 1);
+    if (this.diffEntries[this.cursor]?.kind === "section") this.normalizeCursor(action === "nav.pageUp" ? -1 : 1);
     this.reveal();
     this.actions.render();
   }

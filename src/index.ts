@@ -3,13 +3,15 @@ import { truncateToWidth } from "@earendil-works/pi-tui";
 import { mountDock, type DockHandle } from "./ui/layout-adapter.js";
 import { DiffPanel, type Actions, type Role } from "./ui/diff-panel.js";
 import { createClipboardWriter } from "./ui/clipboard.js";
-import { bindDiffToggle } from "./ui/toggle-shortcut.js";
+import { bindDiffShortcuts } from "./ui/toggle-shortcut.js";
+import { loadKeymap, saveKeymap, KEYMAP_FILE } from "./ui/keymap-store.js";
+import { DEFAULT_KEYMAP, GLOBAL_ACTIONS, keyLabel, keymapError, piKeyConflict, resolveKeymap, type KeyOverrides, type Keymap } from "./ui/keymap.js";
 import { openInExternalEditor, type EditorTui } from "./ui/editor-opener.js";
 import { createCurrentGitView, createHistoryWindowView, createIterationView, separateUntrackedFiles, type IterationView } from "./diffs/iteration-diff.js";
 import { registerCaptureLifecycle } from "./lifecycle/pi-lifecycle.js";
 import { captureWorkspacePaths, workspaceRoot } from "./snapshots/capture.js";
 import { captureCurrentGitDiff, classifyDiffPaths, getGitFileStatuses } from "./snapshots/git-ops.js";
-import { DEFAULT_SETTINGS, SETTINGS_ENTRY, SETTINGS_VERSION, restoreSettings, showDiffSettings } from "./ui/diff-settings.js";
+import { DEFAULT_SETTINGS, SETTINGS_ENTRY, SETTINGS_VERSION, DiffSettingsComponent, restoreSettings, showDiffSettings } from "./ui/diff-settings.js";
 import { loadDockWidth, saveDockWidth, type SavedDockWidth } from "./ui/dock-width-store.js";
 
 /** Silent capture; the native conversation/editor are never replaced. */
@@ -19,7 +21,15 @@ export default function iterationDiff(pi: ExtensionAPI): void {
   let panel: DiffPanel | undefined;
   let modalOpen = false;
   let closeModal: (() => void) | undefined;
-  let toggleShortcut: ReturnType<typeof bindDiffToggle>;
+  let shortcuts: ReturnType<typeof bindDiffShortcuts>;
+  let keyOverrides: KeyOverrides = {};
+  let sessionKeys: Keymap = DEFAULT_KEYMAP;
+  let panelKeys: Keymap = DEFAULT_KEYMAP;
+  const updatePanelKeys = (): void => {
+    panelKeys = { ...resolveKeymap(keyOverrides), "global.open": sessionKeys["global.open"],
+      "global.toggle": sessionKeys["global.toggle"] };
+    panel?.setKeymap(panelKeys);
+  };
   let settings = { ...DEFAULT_SETTINGS };
   let savedWidth: SavedDockWidth | undefined;
   let owner: ExtensionContext | undefined;
@@ -204,8 +214,8 @@ export default function iterationDiff(pi: ExtensionAPI): void {
   });
   pi.on("session_shutdown", () => {
     settingsGeneration++;
-    toggleShortcut?.dispose();
-    toggleShortcut = undefined;
+    shortcuts?.dispose();
+    shortcuts = undefined;
     dismiss();
   });
 
@@ -273,7 +283,7 @@ export default function iterationDiff(pi: ExtensionAPI): void {
     }
     modalOpen = true;
     owner = ctx;
-    ctx.ui.notify(`${reason}; opened modal diff view (Esc/q closes)`, "info");
+    ctx.ui.notify(`${reason}; opened modal diff view`, "info");
     let modalPanel: DiffPanel | undefined;
     try {
       // Inline custom screens restore text with setText(), resetting the native cursor.
@@ -285,7 +295,7 @@ export default function iterationDiff(pi: ExtensionAPI): void {
             editor: finish,
             close: manualDismiss,
           }),
-          { ...settings, maximized: true },
+          { ...settings, maximized: true }, panelKeys,
         );
         panel = modalPanel;
         modalPanel.focused = true;
@@ -314,7 +324,7 @@ export default function iterationDiff(pi: ExtensionAPI): void {
       if (ctx.mode !== "tui") {
         ctx.ui.notify("Diff requires Pi TUI", "warning"); return;
       }
-      toggleShortcut?.rememberEditor();
+      shortcuts?.rememberEditor();
       const version = ++generation;
       const preferencesVersion = settingsGeneration;
       const sessionId = ctx.sessionManager.getSessionId();
@@ -354,7 +364,7 @@ export default function iterationDiff(pi: ExtensionAPI): void {
             resize: (delta) => { dock?.resizeBy(delta); rememberWidth(); },
             setDockWidth: (cols) => dock?.setDockWidth(cols),
             resizeEnd: rememberWidth,
-          }), settings);
+          }), settings, panelKeys);
           refresh();
           if (!automatic && settings.fallbackToCurrent && capture.state.state === "unavailable" && !capture.state.window) {
             applySource(ctx, { kind: "current" });
@@ -391,10 +401,9 @@ export default function iterationDiff(pi: ExtensionAPI): void {
     await openAndFocus(ctx);
   };
   const command = {
-    description: "Toggle the last observed iteration diff (F6 opens/focuses files)",
+    description: "Toggle the last observed iteration diff",
     handler: (_args: string, ctx: ExtensionContext): Promise<void> => toggle(ctx),
   };
-  pi.registerShortcut("f6", { description: "Open or focus diff", handler: openAndFocus });
   const settingsCommand = {
     description: "Configure diff presentation and opt-in automatic opening",
     handler: async (_args: string, ctx: ExtensionContext): Promise<void> => {
@@ -422,6 +431,17 @@ export default function iterationDiff(pi: ExtensionAPI): void {
             next.separateUntracked !== previous.separateUntracked) {
           saveWidth(ctx, next.autoOpen, next.maximized, next.wrapLines, next.sideBySide, next.collapseHunks, next.fallbackToCurrent, next.separateUntracked);
         }
+      }, {
+        current: () => keyOverrides,
+        save: next => {
+          if (version !== settingsGeneration) throw new Error("This settings view is no longer active.");
+          const activeGlobalConflict = keymapError({ ...next, "global.open": sessionKeys["global.open"],
+            "global.toggle": sessionKeys["global.toggle"] });
+          if (activeGlobalConflict) throw new Error(`${activeGlobalConflict} Reload to apply pending global keys first.`);
+          saveKeymap(next);
+          keyOverrides = next;
+          updatePanelKeys();
+        },
       });
       if (version === settingsGeneration) {
         if (!previous.rememberWidth && settings.rememberWidth &&
@@ -487,11 +507,27 @@ export default function iterationDiff(pi: ExtensionAPI): void {
   let registeredCommands = false;
   pi.on("session_start", (_event, ctx) => {
     restore(ctx);
-    toggleShortcut?.dispose();
-    toggleShortcut = bindDiffToggle(ctx, () => panel, () => toggle(ctx));
+    shortcuts?.dispose();
+    const loaded = loadKeymap();
+    keyOverrides = loaded.overrides;
+    sessionKeys = resolveKeymap(keyOverrides);
+    updatePanelKeys();
+    if (loaded.error) ctx.ui.notify(`${KEYMAP_FILE}: ${loaded.error} Using default diff shortcuts.`, "warning");
+    for (const warning of loaded.warnings) ctx.ui.notify(warning, "warning");
+    for (const [id, keys] of Object.entries(keyOverrides)) {
+      const conflict = !id.startsWith("global.") && piKeyConflict(keys, "tui.select.");
+      if (conflict) ctx.ui.notify(`${id} shares a key with Pi's ${conflict}; the focused view owns the key.`, "warning");
+    }
+    shortcuts = bindDiffShortcuts(ctx, sessionKeys, () => panel,
+      (focus, data) => {
+        if (focus instanceof DiffSettingsComponent && focus.capturesKey) return "capture";
+        if (focus === panel && Object.keys(keyOverrides).some(id => !id.startsWith("global.")) && panel?.prefersKey(data)) return "panel";
+      },
+      { "global.open": () => openAndFocus(ctx), "global.toggle": () => toggle(ctx) });
     if (registeredCommands) return;
     if (pi.getCommands().some(entry => entry.name === "diff" || entry.name.startsWith("diff:"))) {
-      ctx.ui.notify("/diff is occupied; use F6 to open the diff dock", "info");
+      const keys = GLOBAL_ACTIONS.map(id => keyLabel(sessionKeys, id)).filter(Boolean).join(" or ");
+      ctx.ui.notify(`/diff is occupied${keys ? `; use ${keys} to open the diff dock` : "; diff opening shortcuts are unbound"}`, "info");
     } else {
       pi.registerCommand("diff", command);
     }

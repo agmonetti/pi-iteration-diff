@@ -1,71 +1,83 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { getKeybindings, isKeyRelease, isKeyRepeat, matchesKey, type Component } from "@earendil-works/pi-tui";
+import { isKeyRelease, isKeyRepeat, matchesKey, parseKey, type Component } from "@earendil-works/pi-tui";
+import { GLOBAL_ACTIONS, formatKey, piKeyConflict, resolveAction, type Keymap } from "./keymap.js";
+import { prioritizeFocusedKeys } from "./layout-adapter.js";
 
-const KEY = "f7";
 const PROBE_WIDGET = "iteration-diff-shortcut-probe";
 
-// Pi 1.4.0 and 1.8.0: the native CustomEditor owns extension shortcut dispatch.
-// Pi exposes no read-only extension shortcut registry. Delegate only a real keypress,
-// never register over an existing binding or call another handler to probe at startup.
+// Pi 1.4.0/1.8.0: delegate real presses to Pi's shortcut dispatcher, never shadow
+// another extension or invoke its handler to discover conflicts at startup.
 type ShortcutEditor = Component & { onExtensionShortcut?: (data: string) => boolean };
+type GlobalAction = typeof GLOBAL_ACTIONS[number];
 
-export function bindDiffToggle(
+export function bindDiffShortcuts(
   ctx: ExtensionContext,
+  keymap: Keymap,
   getPanel: () => Component | undefined,
-  toggle: () => Promise<void>,
+  keyOwner: (focus: Component, data: string) => "capture" | "panel" | undefined,
+  actions: Record<GlobalAction, () => Promise<void>>,
 ): { rememberEditor(): void; dispose(): void } | undefined {
   if (ctx.mode !== "tui" || typeof ctx.ui.onTerminalInput !== "function") return;
-  let focused: (() => Component | null | undefined) | undefined;
+  let focused: (() => Component | null) | undefined;
+  let restoreViewport: (() => void) | undefined;
   ctx.ui.setWidget(PROBE_WIDGET, tui => {
     if ("getFocusedComponent" in tui && typeof tui.getFocusedComponent === "function") {
       const readFocus = tui.getFocusedComponent;
       focused = () => readFocus.call(tui) as Component | null;
+      restoreViewport = prioritizeFocusedKeys(tui, data => {
+        const focus = focused?.();
+        return Boolean(focus && parseKey(data) && keyOwner(focus, data));
+      });
     }
     return { render: () => [], invalidate() {} };
   });
   ctx.ui.setWidget(PROBE_WIDGET, undefined);
-  const fallback = (reason: string): void => {
-    ctx.ui.notify(`${reason}; use /diff or F6 to open the diff`, "warning");
-  };
-  if (!focused) { fallback("Could not verify F7 keyboard routing"); return; }
+  const report = (reason: string): void => ctx.ui.notify(`${reason}; use /diff or an available diff shortcut`, "warning");
+  if (!focused) { report("Could not verify diff keyboard routing"); return; }
   const readFocus = focused;
   let editor: ShortcutEditor | undefined;
   const rememberEditor = (): void => {
-    const component = readFocus();
-    if (component && "onExtensionShortcut" in component &&
-        (component.onExtensionShortcut === undefined || typeof component.onExtensionShortcut === "function")) {
-      editor = component as ShortcutEditor;
-    }
+    const focus = readFocus();
+    if (focus && "onExtensionShortcut" in focus &&
+        (focus.onExtensionShortcut === undefined || typeof focus.onExtensionShortcut === "function")) editor = focus as ShortcutEditor;
   };
   rememberEditor();
-  let reported = false;
-  const reportOccupied = (reason: string): void => {
-    if (reported) return;
-    reported = true;
-    fallback(reason);
+  const reported = new Set<string>();
+  const once = (message: string): void => {
+    if (!reported.has(message)) { reported.add(message); report(message); }
   };
-  const piOwnsKey = (): boolean => Object.values(getKeybindings().getResolvedBindings()).some(keys =>
-    (Array.isArray(keys) ? keys : [keys]).some(key => typeof key === "string" && key.toLowerCase() === KEY));
-  if (piOwnsKey()) reportOccupied("F7 is bound to a Pi action");
-  const dispose = ctx.ui.onTerminalInput(data => {
-    if (!matchesKey(data, KEY) || isKeyRelease(data)) return;
-    if (piOwnsKey()) { reportOccupied("F7 is bound to a Pi action"); return; }
-    rememberEditor();
+  for (const id of GLOBAL_ACTIONS) for (const key of keymap[id]) {
+    const binding = piKeyConflict([key]);
+    if (binding) once(`${formatKey(key)} is bound to a Pi action (${binding})`);
+  }
+  const unsubscribe = ctx.ui.onTerminalInput(data => {
+    if (isKeyRelease(data)) return;
     const focus = readFocus();
+    if (focus && keyOwner(focus, data) === "capture") {
+      focus.handleInput?.(data);
+      return { consume: true };
+    }
+    const action = resolveAction(keymap, data, "global") as GlobalAction | undefined;
+    if (!action) return;
+    const key = keymap[action].find(candidate => matchesKey(data, candidate));
+    if (!key) return;
+    const label = formatKey(key);
+    rememberEditor();
     if (!focus || (focus !== editor && focus !== getPanel())) return;
-    if (!editor) { reportOccupied("Could not verify F7 keyboard routing"); return; }
-    // Let Pi's registered extension handler take precedence, if it owns this press.
+    const binding = piKeyConflict([key]);
+    if (binding) { once(`${label} is bound to a Pi action (${binding})`); return; }
+    if (!editor) { once("Could not verify diff keyboard routing"); return; }
     try {
       if (editor.onExtensionShortcut?.(data)) {
-        reportOccupied("F7 is occupied by another extension");
+        once(`${label} is occupied by another extension`);
         return { consume: true };
       }
     } catch {
-      reportOccupied("An existing F7 handler failed");
+      once(`An existing shortcut handler failed for ${label}`);
       return { consume: true };
     }
-    if (!isKeyRepeat(data)) void toggle().catch(() => fallback("Could not toggle the diff with F7"));
+    if (!isKeyRepeat(data)) void actions[action]().catch(() => report(`Could not perform ${action}`));
     return { consume: true };
   });
-  return { rememberEditor, dispose };
+  return { rememberEditor, dispose() { unsubscribe(); restoreViewport?.(); } };
 }

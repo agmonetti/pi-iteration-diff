@@ -1,12 +1,23 @@
 import {
   HStack, ScrollView, VStack, TuiAltScreen, isViewportTUI,
-  type Component, type StackChild, type TUI, type TuiMouseEvent,
+  type Component, type StackChild, type TUI, type TuiInputListener, type TuiMouseEvent,
 } from "@earendil-works/pi-tui";
 
 // Pi 1.4.0: layoutRoot and getFocusedComponent are not part of the public TUI interface.
 interface InspectedTUI {
   layoutRoot?: Component;
   getFocusedComponent(): Component | null;
+}
+
+// Pi 1.4.0/1.8.0 fullscreen installs its viewport listener before extensions.
+// Let focused diff controls handle customized keyboard input before viewport actions.
+export function prioritizeFocusedKeys(tui: TUI, bypass: (data: string) => boolean): (() => void) | undefined {
+  const host = tui as TUI & { handleViewportInput?: TuiInputListener };
+  const original = host.handleViewportInput;
+  if (!isViewportTUI(tui) || typeof original !== "function") return;
+  const wrapped: TuiInputListener = data => bypass(data) ? undefined : original.call(host, data);
+  host.handleViewportInput = wrapped;
+  return () => { if (host.handleViewportInput === wrapped) host.handleViewportInput = original; };
 }
 
 export interface DockHandle {

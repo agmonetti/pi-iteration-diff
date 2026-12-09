@@ -10,15 +10,19 @@ import { initTheme, type ExtensionAPI, type ExtensionContext, type TerminalInput
 import { Container, ScrollView, TuiAltScreen, VStack, getKeybindings, matchesKey, stripTerminalSequences,
   type Component, type Terminal, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import iterationDiff from "../src/index.js";
+import { DiffPanel } from "../src/ui/diff-panel.js";
 import { defaultLimits } from "../src/snapshots/capture.js";
 import { DEFAULT_SETTINGS, SETTINGS_ENTRY } from "../src/ui/diff-settings.js";
 import { DOCK_WIDTH_FILE } from "../src/ui/dock-width-store.js";
+import { KEYMAP_FILE, saveKeymap } from "../src/ui/keymap-store.js";
 import { ResizableDockRoot } from "../src/ui/layout-adapter.js";
 import { workspace } from "./fixtures/workspace.js";
 
 class TestTerminal implements Terminal {
   columns = 120; rows = 24; kittyProtocolActive = false;
-  start(): void {} stop(): void {} async drainInput(): Promise<void> {}
+  input: (data: string) => void = () => {};
+  start(onInput: (data: string) => void): void { this.input = onInput; }
+  stop(): void {} async drainInput(): Promise<void> {}
   write(): void {} moveBy(): void {} hideCursor(): void {} showCursor(): void {}
   clearLine(): void {} clearFromCursor(): void {} clearScreen(): void {}
   setTitle(): void {} setProgress(): void {} setProgramStatus(): void {}
@@ -41,14 +45,14 @@ async function fixture(autoOpen: boolean, agentDir?: string, nonGit = false) {
   const pi = {
     on(name: string, handler: Handler) { handlers.set(name, [...(handlers.get(name) ?? []), handler]); return () => {}; },
     registerCommand(name: string, command: Command) { commands.set(name, command); },
-    registerShortcut(key: string, shortcut: { handler: (ctx: ExtensionContext) => Promise<void> }) { shortcuts.set(key, shortcut.handler); },
     getCommands: () => [...commands.keys()].map(name => ({ name })),
     appendEntry(customType: string, data: typeof entries[number]["data"]) {
       if (failPersistence) throw new Error("fixture storage failure");
       entries.push({ type: "custom", customType, data });
     },
   } as unknown as ExtensionAPI;
-  const tui = new TuiAltScreen(new TestTerminal());
+  const terminal = new TestTerminal();
+  const tui = new TuiAltScreen(terminal);
   let foreignF7 = false;
   let foreignPresses = 0;
   const editor = { invalidate() {}, render: () => ["draft"], onExtensionShortcut(data: string) {
@@ -75,9 +79,13 @@ async function fixture(autoOpen: boolean, agentDir?: string, nonGit = false) {
       async custom(factory: (tui: TuiAltScreen, theme: unknown, keys: unknown, done: () => void) => Component) {
         let done = false;
         const component = factory(tui, theme, {}, () => { done = true; });
-        for (const key of settingsKeys) component.handleInput?.(key);
-        component.handleInput?.("\x1b");
-        assert.ok(done);
+        const previous = tui.getFocusedComponent();
+        tui.setFocus(component);
+        try {
+          for (const key of settingsKeys) if (!terminalInput?.(key)?.consume) component.handleInput?.(key);
+          component.handleInput?.("\x1b");
+          assert.ok(done);
+        } finally { tui.setFocus(previous); }
       },
       notify(message: string) { notifications.push(message); }, getEditorText: () => draft, setEditorText(text: string) { writes++; draft = text; },
       onTerminalInput(handler: TerminalInputHandler) {
@@ -96,10 +104,16 @@ async function fixture(autoOpen: boolean, agentDir?: string, nonGit = false) {
   };
   iterationDiff(pi);
   await dispatch("session_start");
+  shortcuts.set("f6", async () => {
+    assert.deepEqual(terminalInput?.("\x1b[17~"), { consume: true });
+    for (let i = 0; i < 100 && tui.getFocusedComponent() === editor; i++) await delay(20);
+    assert.notEqual(tui.getFocusedComponent(), editor);
+  });
   let sequence = 0;
-  return { ctx, tui, editor, native, commands, shortcuts, handlers, dispatch, w,
+  return { ctx, tui, terminal, editor, native, commands, shortcuts, handlers, dispatch, w,
     opens: () => opens, writes: () => writes, draft: () => draft,
     pressF7: () => terminalInput?.("\x1b[18~"),
+    pressKey: (key: string) => terminalInput?.(key),
     bindForeignF7() { foreignF7 = true; },
     foreignPresses: () => foreignPresses,
     widgetOpen: () => widget !== undefined,
@@ -217,6 +231,58 @@ test("a Pi action bound to F7 is reported and the key is not consumed", async ()
   } finally { bindings.setUserBindings(previous); }
 });
 
+test("JSON and settings keymaps apply without editing the draft; global changes wait for a new session", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "diff-keys-agent-"));
+  const enterMenu = ["\x1b[A", "\r"];
+  try {
+    saveKeymap({ "panel.close": ["x"], "nav.pageDown": ["p"] }, dir);
+    const f = await fixture(false, dir);
+    f.tui.start();
+    try {
+      await f.begin();
+      for (let i = 0; i < 30; i++) await f.w.write(`added-${i}.txt`, "line\n");
+      await f.finish();
+      await f.shortcuts.get("f6")!(f.ctx);
+      const panel = f.tui.getFocusedComponent()!;
+      assert.ok(panel instanceof DiffPanel);
+      const active = (): string | undefined => stripTerminalSequences(panel.render(90).join("\n")).match(/▏> .*added-\d+\.txt/)?.[0];
+      const first = active(); assert.ok(first);
+      f.terminal.input("\x1b[6~"); assert.equal(active(), first, "old PageDown does not reach Pi's dock paging shim");
+      f.terminal.input("p"); assert.notEqual(active(), first, "remapped PageDown advances the dock cursor");
+      const status = await f.w.git("status", "--porcelain");
+      panel.handleInput?.("q"); assert.equal(f.widgetOpen(), true);
+      // Capture F7 in the toggle row (without toggling), then replace it with F8.
+      await f.settings([...enterMenu, "\x1b[B", "\r", "\x1b[18~", "\r", "\x1b[19~", "\x1b"]);
+      assert.deepEqual(JSON.parse(await readFile(join(dir, KEYMAP_FILE), "utf8")).keybindings["global.toggle"], ["f8"]);
+      assert.equal(f.opens(), 1); assert.equal(f.tui.getFocusedComponent(), panel);
+      assert.equal(f.pressKey("\x1b[19~"), undefined, "global remap requires reload");
+      assert.match(panel.render(90).join("\n"), /F7: toggle/);
+      // Capture a conflicting append key, then replace close with y in the same dock.
+      await f.settings([...enterMenu, "\x1b[B", "\x1b[B", "\r", "a", "y", "\x1b"]);
+      assert.equal(f.tui.getFocusedComponent(), panel);
+      panel.handleInput?.("x"); panel.handleInput?.("q");
+      assert.equal(f.widgetOpen(), true);
+      assert.equal(f.writes(), 0); assert.equal(f.draft(), "existing draft");
+      assert.deepEqual(await f.w.git("status", "--porcelain"), status);
+      panel.handleInput?.("y"); assert.equal(f.widgetOpen(), false);
+      await f.dispatch("session_tree");
+      await f.shortcuts.get("f6")!(f.ctx);
+      f.tui.getFocusedComponent()?.handleInput?.("y"); assert.equal(f.widgetOpen(), false);
+    } finally { f.tui.stop(); await f.close(); }
+    const next = await fixture(false, dir);
+    try {
+      assert.equal(next.pressF7(), undefined);
+      assert.deepEqual(next.pressKey("\x1b[19~"), { consume: true });
+      for (let i = 0; i < 100 && next.tui.getFocusedComponent() === next.editor; i++) await delay(20);
+      const panel = next.tui.getFocusedComponent()!;
+      assert.notEqual(panel, next.editor);
+      assert.match(panel.render(90).join("\n"), /F8: toggle/);
+      panel.handleInput?.("x"); assert.equal(next.widgetOpen(), true);
+      panel.handleInput?.("y"); assert.equal(next.widgetOpen(), false);
+    } finally { await next.close(); }
+  } finally { await rm(dir, { recursive: true, force: true }); }
+});
+
 async function waitForPanel(panel: Component, pattern: RegExp): Promise<void> {
   const until = Date.now() + 4_000;
   let rendered: string;
@@ -246,18 +312,19 @@ test("grouping toggles on the same open Current view and restores on tree change
       panel.handleInput?.("s");
       await waitForPanel(panel, /Current \(HEAD\)/);
       const before = panel.render(90);
-      await f.settings(["\x1b[A", "\r"]);
+      const toggleGrouping = ["\x1b[A", "\x1b[A", "\r"];
+      await f.settings(toggleGrouping);
       await waitForPanel(panel, /Current \(HEAD\)[\s\S]*Tracked \(1 file\)[\s\S]*Untracked \(1 file\)/);
       assert.equal(f.tui.getFocusedComponent(), panel);
       assert.equal(f.opens(), 1);
       assert.equal(f.writes(), 0);
       assert.equal(f.draft(), "existing draft");
-      await f.settings(["\x1b[A", "\r"]);
+      await f.settings(toggleGrouping);
       assert.deepEqual(panel.render(90), before);
       // Only the latest toggle is allowed to update the panel.
-      await f.settings(["\x1b[A", "\r"]);
-      await f.settings(["\x1b[A", "\r"]);
-      await f.settings(["\x1b[A", "\r"]);
+      await f.settings(toggleGrouping);
+      await f.settings(toggleGrouping);
+      await f.settings(toggleGrouping);
       f.setBranch(false);
       await f.dispatch("session_tree");
       await f.shortcuts.get("f6")!(f.ctx);
@@ -278,7 +345,7 @@ test("grouping toggles on the same open Current view and restores on tree change
 test("grouping is inert with a notice in non-Git workspaces", async () => {
   const f = await fixture(false, undefined, true);
   try {
-    await f.settings(["\x1b[A", "\r"]);
+    await f.settings(["\x1b[A", "\x1b[A", "\r"]);
     await f.begin(); await f.finish();
     await f.shortcuts.get("f6")!(f.ctx);
     const panel = f.tui.getFocusedComponent()!;

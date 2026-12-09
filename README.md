@@ -25,6 +25,8 @@ Add `-l` for a project-local installation.
 
 ## Usage
 
+These are the default shortcuts. To change them, see [Keybindings](#keybindings).
+
 | Action | Command / Key |
 |---|---|
 | Open / close diff | `/diff` or `F7` |
@@ -68,6 +70,28 @@ Run `/diff-settings` to configure preferences. Per-user preferences persist in `
 | Remember dock width | On | On / Off |
 
 **Separate untracked files** groups `Last iteration`, `Current (HEAD)`, and `History` into tracked changes first, then untracked changes. Classification uses Git status when the view opens, the source changes, or the setting is turned on. A new file that's already staged belongs in Tracked; an edited pre-existing untracked file belongs in Untracked. The setting does not add files to the review, and has no effect outside Git. The sections share all diff limits. `C` copies the sections in panel order; `c` copies just the selection as before.
+
+### Keybindings
+
+Open `/diff-settings` → **Keybindings** to see every action and its current or default keys. Use Enter to replace the keys, `+` to add another key, `-` to unbind, or Delete to reset the action. While capturing, Esc cancels and Backspace resets. **Reset all keybindings** asks for confirmation. Panel changes take effect immediately; run `/reload` for `global.open` and `global.toggle`.
+
+You can also edit `<agent-dir>/iteration-diff-keys.json` and run `/reload`:
+
+```json
+{
+  "version": 2,
+  "keybindings": {
+    "panel.close": ["x"],
+    "panel.append": ["a", "ctrl+a"],
+    "global.toggle": ["f8"],
+    "nav.home": []
+  }
+}
+```
+
+Omitted actions use defaults; `[]` or `null` unbinds an action. Use Pi key IDs such as `shift+up`, `f8`, `?` or `shift+h` (`H`). Only single keys with optional modifiers, not key sequences. Global shortcuts require a function key or a Ctrl/Alt/Super combination that is free in Pi; they cannot take over typing or editor controls. Existing extension shortcuts take precedence and conflicts are reported when pressed. Esc remains a safe exit, even if panel exit actions are unbound. Pi's dialog navigation and all mouse gestures are unchanged. The file is per user, not per repository, and is separate from presentation preferences. Unknown action IDs are reported and ignored; invalid or conflicting files fall back to defaults without being overwritten.
+
+On Linux, terminal and multiplexer bindings may intercept keys; on macOS, function keys can require Fn and Option behavior depends on the terminal; on native Windows, Windows Terminal can reserve modifiers and AltGr may not arrive as a distinct key. Prefer a key Pi can detect in capture mode. If Herdr or tmux intercepts the key, use `/diff` or choose another binding.
 
 ## Compatibility
 

@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - `F7` toggles the diff from the editor or diff view, including the narrow modal fallback, without overriding existing bindings. `F6` still opens or focuses.
+- Remap, unbind, or reset diff shortcuts in `/diff-settings` or the per-user `iteration-diff-keys.json`. Panel changes apply immediately; global shortcuts apply after `/reload`.
 
 ### Fixed
 

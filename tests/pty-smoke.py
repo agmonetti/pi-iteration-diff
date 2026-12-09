@@ -1,5 +1,6 @@
 """Isolated Pi CLI smoke. Injected PTY input is NOT a human/Herdr mouse test."""
 import fcntl
+import json
 import os
 import pty
 import re
@@ -110,6 +111,39 @@ def main():
             assert b"F7-DRAXYZFT" in text_since(start), "F7 did not close the modal and restore the draft cursor"
             resize(120)
             send(b"\x03")
+
+            keyfile = Path(temp) / "iteration-diff-keys.json"
+            keyfile.write_text(json.dumps({"version": 2, "keybindings": {
+                "panel.close": ["x"], "global.open": ["f9"], "global.toggle": ["f8"],
+            }}), encoding="utf-8")
+            send(b"/reload\r")
+            start = len(output)
+            send(b"\x1b[17~" + f7)
+            assert b"DIFF" not in output[start:], "reloaded global mappings left the old keys active"
+            send(b"\x1b[20~")  # F9
+            assert b"DIFF" in output[start:], "JSON global.open remap did not open the dock"
+            send(b"\t")
+            send(b"/diff-settings\r")
+            start = len(output)
+            send(b"\x1b[A\r\x1b[B\x1b[B\r")
+            assert b"Keybindings" in output[start:] and b"Press a key" in output[start:]
+            start = len(output)
+            send(b"a")
+            assert b"panel.close and panel.append" in text_since(start), "capture did not report the conflicting append key"
+            send(b"y")
+            assert json.loads(keyfile.read_text(encoding="utf-8"))["keybindings"]["panel.close"] == ["y"]
+            send(b"\x1b")
+            send(b"\x1b")
+            send(b"\x1b[20~")  # F9 focuses the dock already open behind settings
+            start = len(output)
+            send(b"xy")  # x is inert, y dismisses without waiting for reload
+            send(b"KEYMAP-DRAFT")
+            assert b"KEYMAP-DRAFT" in text_since(start) and b"yKEYMAP-DRAFT" not in text_since(start)
+            send(b"\x03")
+            start = len(output)
+            send(b"\x1b[19~")  # F8
+            assert b"DIFF" in output[start:], "JSON global.toggle remap did not open the dock"
+            send(b"\x1b[19~")
             send(b"/diff\r")
             assert b"Failed to load extension" not in output
             assert b"Layout desconocido" not in output
@@ -119,7 +153,7 @@ def main():
             pump(2)
             assert child.poll() == 0, "Pi did not exit cleanly"
             assert b"\x1b[?1006l" in output, "mouse reset missing"
-            print("PASS: isolated Pi PTY /diff, F6, reload, F7 from both focuses, narrow modal, draft/cursor, clean exit/mouse reset")
+            print("PASS: isolated Pi PTY /diff, F6, reload, F7 from both focuses, narrow modal, draft/cursor, JSON remaps, settings capture, clean exit/mouse reset")
             print("LIMIT: ANSI stream assertions outside Git; no visual/manual Herdr validation or lifecycle model run")
         except Exception:
             # Only synthetic isolated content is printed, never a real session transcript.

@@ -3,6 +3,7 @@ import { test } from "node:test";
 import { stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
 import type { DiffRow, IterationView } from "../src/diffs/iteration-diff.js";
 import { DiffPanel } from "../src/ui/diff-panel.js";
+import { resolveKeymap } from "../src/ui/keymap.js";
 
 function makeSearchPanel() {
   let editorCalls = 0;
@@ -113,4 +114,29 @@ test("hotkey cheatsheet (H and F1) renders column-safe help and exits cleanly wi
   panel.handleInput("q");
   assert.equal(panel.isHelpShown, false);
   assert.equal(closeCalls(), 0);
+});
+
+test("remapped search and help use active bindings, with Esc as a safe exit", () => {
+  const { panel, closeCalls } = makeSearchPanel();
+  panel.setKeymap(resolveKeymap({
+    "panel.search": ["t"], "search.confirm": ["f10"], "search.backspace": ["f11"],
+    "panel.help": ["f12"], "panel.editor": [], "panel.close": [],
+  }));
+  panel.handleInput("/");
+  assert.doesNotMatch(panel.render(100).at(-1)!, /type to search/);
+  panel.handleInput("t");
+  assert.match(panel.render(100).at(-1)!, /F10: jump/);
+  panel.handleInput("tokenx");
+  panel.handleInput("\x7f"); assert.equal(panel.activeSearchQuery, "tokenx");
+  panel.handleInput("\x1b[23~"); assert.equal(panel.activeSearchQuery, "token");
+  panel.handleInput("\r"); assert.match(panel.render(100).at(-1)!, /token█/);
+  panel.handleInput("\x1b[21~"); assert.doesNotMatch(panel.render(100).at(-1)!, /token█/);
+  panel.handleInput("H"); assert.equal(panel.isHelpShown, false);
+  panel.handleInput("\x1b[24~"); assert.equal(panel.isHelpShown, true);
+  const help = panel.render(100).join("\n");
+  assert.match(help, /t · n · N · Esc\s+Search/);
+  assert.match(help, /F10 · F11\s+Search input/);
+  panel.handleInput("\x1b"); assert.equal(panel.isHelpShown, false);
+  panel.handleInput("\x1b"); assert.equal(closeCalls(), 0, "first Escape clears the active query");
+  panel.handleInput("\x1b"); assert.equal(closeCalls(), 1, "Escape can leave even an unbound panel");
 });
