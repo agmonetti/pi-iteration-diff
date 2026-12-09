@@ -167,7 +167,7 @@ test("settings payload accepts legacy files without maximized and rejects invali
 
 test("DiffSettingsComponent exposes Maximized full view with toggle and arrows", () => {
   let changed: DiffSettings | undefined;
-  const tui = { requestRender() {} } as unknown as TUI;
+  const tui = { terminal: { rows: 24 }, requestRender() {} } as unknown as TUI;
   const theme = { fg: (_role: string, text: string) => text, bg: (_role: string, text: string) => text,
     bold: (text: string) => text } as unknown as Theme;
   const comp = new DiffSettingsComponent(tui, theme, DEFAULT_SETTINGS, next => { changed = next; }, () => {});

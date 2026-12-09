@@ -201,7 +201,7 @@ test("settings payload and component expose Wrap long lines (per-branch, default
   assert.equal(parseSettings(legacy)?.wrapLines, false, "legacy payloads default to Off");
 
   let changed: DiffSettings | undefined;
-  const tui = { requestRender() {} } as unknown as TUI;
+  const tui = { terminal: { rows: 24 }, requestRender() {} } as unknown as TUI;
   const theme = { fg: (_role: string, text: string) => text, bg: (_r: string, t: string) => t,
     bold: (text: string) => text } as unknown as Theme;
   const comp = new DiffSettingsComponent(tui, theme, DEFAULT_SETTINGS, next => { changed = next; }, () => {});

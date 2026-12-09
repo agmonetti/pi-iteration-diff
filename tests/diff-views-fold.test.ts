@@ -125,7 +125,7 @@ test("collapseHunks and sideBySide preferences validate, default Off, and toggle
   assert.equal(parseSettings({ ...data, collapseHunks: 1 }), undefined);
 
   let changed: DiffSettings | undefined;
-  const tui = { requestRender() {} } as unknown as TUI;
+  const tui = { terminal: { rows: 24 }, requestRender() {} } as unknown as TUI;
   const theme = { fg: (_r: string, t: string) => t, bg: (_r: string, t: string) => t, bold: (t: string) => t } as unknown as Theme;
   const comp = new DiffSettingsComponent(tui, theme, DEFAULT_SETTINGS, next => { changed = next; }, () => {});
   const rendered = comp.render(80).map(stripTerminalSequences).join("\n");

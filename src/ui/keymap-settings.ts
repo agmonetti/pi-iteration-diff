@@ -20,13 +20,15 @@ export class KeymapMenu {
     const map = resolveKeymap(overrides);
     const rows = [...ACTIONS.map(id => `${id}: ${keyLabel(map, id) || "Unbound"}${overrides[id] === undefined ? " (Default)" : ""}`),
       "Reset all keybindings"];
-    const count = Math.max(1, height - 5);
+    const count = Math.max(1, height - 3);
     const start = Math.max(0, Math.min(this.row - Math.floor(count / 2), rows.length - count));
     const footer = this.mode === "reset" ? "Reset all? Enter: confirm · Esc: cancel" : this.capturesKey
       ? "Press a key · Esc: cancel · Backspace: reset"
       : "Enter: replace · +: add · -: unbind · Delete: reset · Esc: back";
-    const lines = ["Diff Settings / Keybindings", ...rows.slice(start, start + count).map((line, index) => `${index + start === this.row ? "→" : " "} ${line}`),
-      footer, this.message || "Global shortcuts take effect after /reload."];
+    const lines = rows.slice(start, start + count).map((line, index) => `${index + start === this.row ? "→" : " "} ${line}`);
+    if (height >= 2) lines.unshift("Diff Settings / Keybindings");
+    if (height >= 3) lines.push(footer);
+    if (height >= 4) lines.push(this.message || "Global shortcuts take effect after /reload.");
     return lines.map(line => truncateToWidth(line, width));
   }
 

@@ -39,8 +39,8 @@ def main():
         output = bytearray()
         f7 = b"\x1b[18~"
 
-        def resize(columns):
-            fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", 30, columns, 0, 0))
+        def resize(columns, rows=30):
+            fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", rows, columns, 0, 0))
             child.send_signal(signal.SIGWINCH)
             pump()
 
@@ -70,9 +70,19 @@ def main():
             send(b"/diff\r")
             assert b"DIFF" in output, "sidebar did not render"
             send(b"\x1b")  # /diff now focuses the dock; return to editor for the next command
+            start = len(output)
             send(b"/diff-settings\r")
-            assert b"Auto-open after iteration" in output, "six-preference settings UI did not render"
+            assert b"Auto-open after iteration" in output[start:], "settings UI did not render"
+            assert ("─" * 120).encode() in text_since(start), "settings did not span the viewport"
+            resize(72, 10)
+            start = len(output)
+            send(b"\x1b[A")  # wrap to Keybindings in a short pane
+            assert "→ Keybindings".encode() in text_since(start), "settings selected row was clipped"
+            send(b"\r")
+            assert b"Diff Settings / Keybindings" in output[start:], "keybindings did not open in a short pane"
             send(b"\x1b")
+            send(b"\x1b")
+            resize(120)
             send(b"DRAFT-M2")
             send(b"\x1b[17~")  # F6
             send(b"\x1b")

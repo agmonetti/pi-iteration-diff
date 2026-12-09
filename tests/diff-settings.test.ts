@@ -53,7 +53,7 @@ test("DiffSettingsComponent: arrow navigation, Dock width editing with limits, E
   let changed: DiffSettings | undefined;
   let closed = false;
   let renders = 0;
-  const tui = { requestRender() { renders++; } } as unknown as TUI;
+  const tui = { terminal: { rows: 24 }, requestRender() { renders++; } } as unknown as TUI;
   const theme = {
     fg: (_role: string, text: string) => text,
     bg: (_role: string, text: string) => text,
@@ -131,7 +131,7 @@ test("DiffSettingsComponent: arrow navigation, Dock width editing with limits, E
 
 test("DiffSettingsComponent: boolean toggles and filePaths cycling without breaking", () => {
   let changed: DiffSettings | undefined;
-  const tui = { requestRender() {} } as unknown as TUI;
+  const tui = { terminal: { rows: 24 }, requestRender() {} } as unknown as TUI;
   const theme = { fg: (_r: string, t: string) => t, bg: (_r: string, t: string) => t, bold: (t: string) => t } as unknown as Theme;
   const comp = new DiffSettingsComponent(tui, theme, DEFAULT_SETTINGS, next => { changed = next; }, () => {});
 
@@ -177,7 +177,7 @@ test("DiffSettingsComponent: boolean toggles and filePaths cycling without break
 });
 
 test("DiffSettingsComponent: mouse click selects items and toggles / edits", () => {
-  const tui = { requestRender() {} } as unknown as TUI;
+  const tui = { terminal: { rows: 24 }, requestRender() {} } as unknown as TUI;
   const theme = { fg: (_r: string, t: string) => t, bg: (_r: string, t: string) => t, bold: (t: string) => t } as unknown as Theme;
   const comp = new DiffSettingsComponent(tui, theme, DEFAULT_SETTINGS, () => {}, () => {});
 
@@ -192,11 +192,11 @@ test("DiffSettingsComponent: mouse click selects items and toggles / edits", () 
   assert.equal(comp.currentSettings.lineNumbers, false);
 });
 
-test("showDiffSettings uses a native overlay so Pi does not restore the draft via setText", async () => {
+test("showDiffSettings covers whole terminal rows without replacing Pi's editor", async () => {
   let customOptions: Record<string, unknown> | undefined;
   let customComponent: Component | undefined;
   const theme = { fg: (_r: string, t: string) => t, bg: (_r: string, t: string) => t, bold: (t: string) => t } as unknown as Theme;
-  const tui = { requestRender() {} } as unknown as TUI;
+  const tui = { terminal: { rows: 24 }, requestRender() {} } as unknown as TUI;
   const ctx = {
     mode: "tui",
     ui: {
@@ -210,9 +210,33 @@ test("showDiffSettings uses a native overlay so Pi does not restore the draft vi
 
   await showDiffSettings(ctx, DEFAULT_SETTINGS, () => {});
   assert.equal(customOptions?.overlay, true);
+  assert.deepEqual(customOptions?.overlayOptions, { width: "100%", anchor: "bottom-center" });
   assert.ok(customComponent instanceof DiffSettingsComponent);
   const lines = customComponent.render(80);
   assert.ok(lines.some(l => l.includes("Diff Settings")));
   assert.ok(lines.some(l => l.includes("Dock width")));
   assert.ok(lines.some(l => l.includes("Auto-open after iteration")));
+});
+
+test("settings and keybindings keep the selected row visible in a short pane", () => {
+  const terminal = { rows: 8 };
+  const tui = { terminal, requestRender() {} } as unknown as TUI;
+  const theme = { fg: (_r: string, t: string) => t, bold: (t: string) => t } as unknown as Theme;
+  const comp = new DiffSettingsComponent(tui, theme, DEFAULT_SETTINGS, () => {}, () => {}, {
+    current: () => ({}), save() {},
+  });
+  comp.handleInput("\x1b[A"); // Wrap to Keybindings.
+  const lines = comp.render(48);
+  assert.ok(lines.length <= terminal.rows);
+  assert.match(lines.join("\n"), /→ Keybindings/);
+  assert.match(lines.at(-1)!, /Esc: close/);
+  const y = lines.findIndex(line => line.includes("→ Keybindings"));
+  comp.handleMouse({ type: "click", button: "left", x: 5, y, screenX: 5, screenY: y, width: 48, height: lines.length, shift: false, alt: false, ctrl: false });
+  comp.handleInput("\x1b[A"); // Wrap to Reset all keybindings.
+  assert.match(comp.render(48).join("\n"), /→ Reset all keybindings/);
+  terminal.rows = 4;
+  assert.ok(comp.render(48).length <= terminal.rows);
+  assert.match(comp.render(48).join("\n"), /→ Reset all keybindings/);
+  comp.handleInput("\x1b");
+  assert.match(comp.render(48).join("\n"), /→ Keybindings/);
 });

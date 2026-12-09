@@ -1,5 +1,12 @@
 # PROGRESS.md — Project Living Log
 
+### 2026-12-09 — Fix settings overlapping the transcript
+
+- `3fc5bc5` moved `/diff-settings` from inline UI to Pi's default centered overlay. Pi's 80-column default sliced across transcript rows in wide panes; the preferences list also did not fit short panes. Settings now use a separated, full-width bottom overlay. Both menus keep the selected row visible on resize, and preference clicks use the same visible range as rendering. The native editor is not replaced, and settings and shortcut persistence are unchanged.
+- Targeted regressions failed before the fix (default overlay options and oversized settings list). The first full run also caught a stale terminal mock and a truncated footer at 48 columns; corrected the fixture and shortened the hint. Final `npm run check`: **PASS**, typecheck and 243 tests on Arch Linux 7.3.6, Node v26.13.1.
+- Isolated `python3 tests/pty-smoke.py`: **PASS** with Pi 1.8.0 and npm-pinned Pi 1.4.0 (`xterm-256color`). Checks a viewport-width separator, short-pane resize and navigation into Keybindings, remapping, closing, and return to native input.
+- The editor's auxiliary linter flagged five pre-existing style findings on unchanged lines of `tests/diff-maximized.test.ts`; they were left out of scope. **NOT RUN:** live Pi/Herdr visual validation and native macOS/Windows CI. Next: validate in the reported Herdr pane after an authorized package update; the installed copy and user preferences were not changed.
+
 ### 2026-12-09 — Local rollout for manual validation (Issues #5–#7)
 
 - User authorized pushing `main` and updating only the installed `pi-iteration-diff` package. Its detached checkout fast-forwarded from `9f3662c` to feature tip `3fc5bc5` from the development repository. The pre-existing modified installed `package-lock.json` and the user's diff preferences were verified unchanged; no dependencies or Herdr integration changed.

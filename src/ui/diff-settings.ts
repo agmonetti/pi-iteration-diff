@@ -108,16 +108,36 @@ export class DiffSettingsComponent implements Component {
 
   invalidate(): void {}
 
+  private visibleItems() {
+    const height = this.tui.terminal.rows;
+    let header = 0;
+    if (height >= 2) header++;
+    if (height >= 4) header++;
+    const count = Math.min(this.rowCount, Math.max(1, height - header - (height >= 3 ? 1 : 0)));
+    const start = Math.max(0, Math.min(this.selectedIndex - Math.floor(count / 2), this.rowCount - count));
+    return { header, start, end: start + count };
+  }
+
   render(width: number): string[] {
-    if (this.keymapMenu) return this.keymapMenu.render(width, this.tui.terminal.rows);
+    const height = this.tui.terminal.rows;
+    const divider = () => this.theme.fg("border", "─".repeat(width));
+    if (this.keymapMenu) {
+      if (height >= 5) return [divider(), ...this.keymapMenu.render(width, height - 1)];
+      return this.keymapMenu.render(width, height);
+    }
     const lines: string[] = [];
     const maxLabelWidth = 27;
+    const { header, start, end } = this.visibleItems();
 
-    lines.push(truncateToWidth(this.theme.fg("accent", this.theme.bold("Diff Settings")), width));
-    lines.push("");
+    if (header === 2) lines.push(divider());
+    if (header > 0) lines.push(truncateToWidth(this.theme.fg("accent", this.theme.bold("Diff Settings")), width));
 
-    for (let i = 0; i < SETTING_ITEMS.length; i++) {
-      const item = SETTING_ITEMS[i]!;
+    for (let i = start; i < end; i++) {
+      const item = SETTING_ITEMS[i];
+      if (!item) {
+        lines.push(truncateToWidth(`${this.selectedIndex === i ? "→ " : "  "}Keybindings  ›`, width));
+        continue;
+      }
       const isSelected = this.selectedIndex === i;
       const prefix = isSelected ? this.theme.fg("accent", "→ ") : "  ";
       const labelPadded = item.label.padEnd(maxLabelWidth, " ");
@@ -164,12 +184,11 @@ export class DiffSettingsComponent implements Component {
       lines.push(truncateToWidth(`${prefix}${labelStr}  ${valueStr}`, width));
     }
 
-    if (this.keymaps) lines.push(truncateToWidth(`${this.selectedIndex === SETTING_ITEMS.length ? "→ " : "  "}Keybindings  ›`, width));
-    lines.push("");
+    if (height < 3) return lines;
     if (this.isEditingDockWidth) {
       lines.push(truncateToWidth(this.theme.fg("dim", "  ←/→: adjust (30%–60%) · Enter: confirm · Esc: cancel"), width));
     } else {
-      lines.push(truncateToWidth(this.theme.fg("dim", "  ↑/↓: navigate · Enter: edit/toggle · Esc: close"), width));
+      lines.push(truncateToWidth(this.theme.fg("dim", "  ↑/↓: move · Enter: edit/toggle · Esc: close"), width));
     }
 
     return lines;
@@ -384,8 +403,9 @@ export class DiffSettingsComponent implements Component {
   handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
     if (this.keymapMenu) return { handled: true };
     if (event.type === "click" && event.button === "left") {
-      const itemIndex = event.y - 2;
-      if (itemIndex >= 0 && itemIndex < this.rowCount) {
+      const { header, start, end } = this.visibleItems();
+      const itemIndex = start + event.y - header;
+      if (itemIndex >= start && itemIndex < end) {
         if (this.isEditingDockWidth && itemIndex !== 0) {
           this.isEditingDockWidth = false;
         }
@@ -416,7 +436,8 @@ export async function showDiffSettings(
     ctx.ui.notify("Diff settings require Pi TUI", "warning");
     return;
   }
+  // Bottom-align across the viewport so transcript lines aren't cut around the menu.
   await ctx.ui.custom<void>((tui, theme, _keys, done) => {
     return new DiffSettingsComponent(tui, theme, settings, change, () => done(), keymaps);
-  }, { overlay: true });
+  }, { overlay: true, overlayOptions: { width: "100%", anchor: "bottom-center" } });
 }
