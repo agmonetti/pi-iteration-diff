@@ -165,3 +165,29 @@ test("iteration, current and history split by review-time status without rewriti
     assert.deepEqual(await readFile(join(w.root, ".git/index")), index);
   } finally { await w.close(); }
 });
+
+test("classification scopes Git status to the requested literal paths", async () => {
+  const w = await workspace();
+  const signal = AbortSignal.timeout(10_000);
+  try {
+    await w.git("init", "-q");
+    await w.write(".gitignore", "deps/\n");
+    await w.write("tracked.txt", "old\n");
+    await w.git("add", "--", ".gitignore", "tracked.txt");
+    await w.git("-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "commit", "-qm", "init");
+    await mkdir(join(w.root, "deps"));
+    await w.write("deps/unrelated.txt", "ignored dependency\n");
+    await w.write("tracked.txt", "new\n");
+    await w.write("star[1].txt", "literal glob characters\n");
+    await w.write("star1.txt", "would match an unescaped glob\n");
+    // Enough paths to cross the per-invocation pathspec chunk size.
+    const padding = Array.from({ length: 400 }, (_, i) => `missing/${"x".repeat(20)}-${i}.txt`);
+    const review = await classifyDiffPaths(w.root, ["tracked.txt", "star[1].txt", ...padding], signal);
+    assert.ok(review);
+    assert.equal(review.get("tracked.txt"), "unstaged");
+    assert.equal(review.get("star[1].txt"), "untracked");
+    assert.equal(review.has("star1.txt"), false);
+    assert.equal(review.has("deps/unrelated.txt"), false);
+    assert.equal(review.size, 402);
+  } finally { await w.close(); }
+});
