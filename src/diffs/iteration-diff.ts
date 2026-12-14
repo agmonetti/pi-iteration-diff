@@ -17,7 +17,7 @@ export interface IterationView {
 export interface DiffSection {
   readonly start: number;
   readonly count: number;
-  readonly label: "Tracked" | "Untracked";
+  readonly label: "Tracked" | "Untracked" | "Ignored";
 }
 
 export function diffSectionTitle(section: DiffSection): string {
@@ -25,30 +25,49 @@ export function diffSectionTitle(section: DiffSection): string {
 }
 
 /** Reorder the already budgeted view, never rebuild a separate diff per section. */
-export function separateUntrackedFiles(view: IterationView, statuses: ReadonlyMap<string, GitFileStatus>): IterationView {
+/**
+ * Groups files as Tracked, Untracked and, for opt-in included ignored paths, Ignored.
+ * Other Git-ignored files are dropped.
+ */
+export function separateUntrackedFiles(
+  view: IterationView,
+  statuses: ReadonlyMap<string, GitFileStatus>,
+  includedIgnored: readonly string[] = [],
+): IterationView {
   const tracked: DiffFile[] = [];
   const untracked: DiffFile[] = [];
+  const ignored: DiffFile[] = [];
   const sections: DiffSection[] = [];
   const notices: string[] = [];
+  const included = (path: string): boolean => includedIgnored.some(p => path === p || path.startsWith(`${p}/`));
+  const group = (path: string): "tracked" | "untracked" | "ignored" | undefined => {
+    const status = statuses.get(path);
+    if (status === "ignored") return included(path) ? "ignored" : undefined;
+    return status === "untracked" ? "untracked" : "tracked";
+  };
   for (const file of view.files) {
-    const status = statuses.get(file.path);
-    if (status === "ignored" || (file.previousPath && statuses.get(file.previousPath) === "ignored")) continue;
-    (status === "untracked" ? untracked : tracked).push(file);
+    const kind = group(file.path);
+    if (!kind || (file.previousPath && !group(file.previousPath))) continue;
+    (kind === "untracked" ? untracked : kind === "ignored" ? ignored : tracked).push(file);
   }
   if (tracked.length) sections.push({ start: 0, count: tracked.length, label: "Tracked" });
   if (untracked.length) sections.push({ start: tracked.length, count: untracked.length, label: "Untracked" });
+  if (ignored.length) sections.push({ start: tracked.length + untracked.length, count: ignored.length, label: "Ignored" });
   let omittedTracked = 0;
   let omittedUntracked = 0;
+  let omittedIgnored = 0;
   for (const path of view.omittedFilePaths ?? []) {
-    const status = statuses.get(path);
-    if (status === "untracked") omittedUntracked++;
-    else if (status !== "ignored") omittedTracked++;
+    const kind = group(path);
+    if (kind === "untracked") omittedUntracked++;
+    else if (kind === "ignored") omittedIgnored++;
+    else if (kind) omittedTracked++;
   }
   if (omittedTracked) notices.push(`Tracked: ${omittedTracked} omitted by the shared file limit.`);
   if (omittedUntracked) notices.push(`Untracked: ${omittedUntracked} omitted by the shared file limit.`);
+  if (omittedIgnored) notices.push(`Ignored: ${omittedIgnored} omitted by the shared file limit.`);
   if (view.captureIncomplete) notices.push("Incomplete capture: tracked or untracked changes may be missing.");
   if (view.files.length && !sections.length && !notices.length) notices.push("No reviewable changes after Git exclusions.");
-  return { ...view, files: [...tracked, ...untracked], sections, notices: [...notices, ...view.notices] };
+  return { ...view, files: [...tracked, ...untracked, ...ignored], sections, notices: [...notices, ...view.notices] };
 }
 
 export interface DiffFile {

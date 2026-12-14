@@ -16,6 +16,8 @@ export interface Snapshot {
   readonly binaries?: ReadonlyMap<string, BinaryEntry>;
   readonly symlinks?: ReadonlyMap<string, string>;
   readonly omitted: ReadonlyMap<string, string>;
+  /** Opt-in Git-ignored path prefixes whose contents were enumerated despite ignored ancestors. */
+  readonly included?: readonly string[];
   readonly enumerationComplete: boolean;
   readonly issues: readonly string[];
   readonly bytes: number;
@@ -258,6 +260,9 @@ export function compareSnapshots(before: Snapshot, after: Snapshot): NetDelta {
   const changes: FileDelta[] = [];
   const unknown = (snapshot: Snapshot, path: string): boolean => {
     if (!snapshot.enumerationComplete) return true;
+    if (snapshot.omitted.has(path)) return true;
+    // An ignored ancestor hides absence, unless an opt-in include enumerated this path.
+    if (snapshot.included?.some(p => path === p || path.startsWith(`${p}/`))) return false;
     const parts = path.split("/");
     return parts.some((_, i) => {
       const prefix = parts.slice(0, i + 1).join("/");

@@ -13,10 +13,15 @@ import { captureWorkspacePaths, workspaceRoot } from "./snapshots/capture.js";
 import { captureCurrentGitDiff, classifyDiffPaths, getGitFileStatuses } from "./snapshots/git-ops.js";
 import { DEFAULT_SETTINGS, SETTINGS_ENTRY, SETTINGS_VERSION, DiffSettingsComponent, restoreSettings, showDiffSettings } from "./ui/diff-settings.js";
 import { loadDockWidth, saveDockWidth, type SavedDockWidth } from "./ui/dock-width-store.js";
+import { INCLUDE_FILE, loadIncludes, parseIncludeText, saveIncludes, type IncludeMap } from "./ui/include-store.js";
 
 /** Silent capture; the native conversation/editor are never replaced. */
 export default function iterationDiff(pi: ExtensionAPI): void {
-  const capture = registerCaptureLifecycle(pi);
+  // Opt-in per-repository ignored paths, resolved at each capture: a list changed
+  // mid-request yields unknown endpoints (partial) for those paths, never false creations.
+  let includes: IncludeMap = {};
+  const includedFor = (root: string | undefined): readonly string[] => (root ? includes[root] ?? [] : []);
+  const capture = registerCaptureLifecycle(pi, root => ({ includeIgnored: includedFor(root) }));
   let dock: DockHandle | undefined;
   let panel: DiffPanel | undefined;
   let modalOpen = false;
@@ -115,8 +120,9 @@ export default function iterationDiff(pi: ExtensionAPI): void {
         const signal = AbortSignal.any([request.signal, AbortSignal.timeout(5_000)]);
         const paths = [...view.files.flatMap(file => file.previousPath ? [file.path, file.previousPath] : [file.path]),
           ...(view.omittedFilePaths ?? [])];
-        const statuses = await classifyDiffPaths(root ?? await workspaceRoot(ctx.cwd, signal), paths, signal);
-        apply(statuses ? separateUntrackedFiles(view, statuses)
+        const repo = root ?? await workspaceRoot(ctx.cwd, signal);
+        const statuses = await classifyDiffPaths(repo, paths, signal);
+        apply(statuses ? separateUntrackedFiles(view, statuses, includedFor(repo))
           : withNotice("Separate untracked files requires a Git repository."));
       } catch {
         apply(withNotice("Could not classify files; showing the combined list."));
@@ -412,7 +418,15 @@ export default function iterationDiff(pi: ExtensionAPI): void {
         autoOpen: settings.autoOpen, maximized: settings.maximized, wrapLines: settings.wrapLines,
         sideBySide: settings.sideBySide, collapseHunks: settings.collapseHunks,
         fallbackToCurrent: settings.fallbackToCurrent, separateUntracked: settings.separateUntracked };
-      await showDiffSettings(ctx, settings, next => {
+      let repo: string | undefined;
+      try { repo = capture.scope?.root ?? await workspaceRoot(ctx.cwd); } catch { repo = undefined; }
+      const includesSummary = (): string => {
+        if (!repo) return "Unavailable";
+        const count = includedFor(repo).length;
+        if (!count) return "None";
+        return count === 1 ? "1 path" : `${count} paths`;
+      };
+      const action = await showDiffSettings(ctx, settings, next => {
         if (version !== settingsGeneration) return;
         if (!previous.rememberWidth && next.rememberWidth &&
             next.dockWidth === DEFAULT_SETTINGS.dockWidth && savedWidth) {
@@ -442,7 +456,7 @@ export default function iterationDiff(pi: ExtensionAPI): void {
           keyOverrides = next;
           updatePanelKeys();
         },
-      });
+      }, includesSummary);
       if (version === settingsGeneration) {
         if (!previous.rememberWidth && settings.rememberWidth &&
             settings.dockWidth === DEFAULT_SETTINGS.dockWidth && savedWidth) {
@@ -464,7 +478,31 @@ export default function iterationDiff(pi: ExtensionAPI): void {
         }
         if (!settings.rememberWidth && !dock) settings = { ...settings, dockWidth: DEFAULT_SETTINGS.dockWidth };
       }
+      if (action === "edit-includes" && version === settingsGeneration) await editIncludes(ctx, repo);
     },
+  };
+  const editIncludes = async (ctx: ExtensionContext, repo: string | undefined): Promise<void> => {
+    if (!repo) { ctx.ui.notify("Include ignored paths requires a workspace root", "warning"); return; }
+    if (typeof ctx.ui.editor !== "function") { ctx.ui.notify("Include ignored paths requires Pi's editor dialog", "warning"); return; }
+    const version = settingsGeneration;
+    const prefill = [
+      "# Git-ignored paths to show in /diff for this repository, one per line.",
+      "# Relative to the repository root; a directory includes everything below it.",
+      "# Secret-looking files (.env, keys, credentials) stay excluded.",
+      ...includedFor(repo),
+    ].join("\n");
+    const text = await ctx.ui.editor(`Include ignored paths · ${repo}`, prefill);
+    if (text === undefined || version !== settingsGeneration) return;
+    const { paths, rejected } = parseIncludeText(text);
+    try {
+      includes = saveIncludes(repo, paths);
+    } catch (error) {
+      ctx.ui.notify(`${INCLUDE_FILE}: ${error instanceof Error ? error.message : "could not be saved"}`, "warning");
+      return;
+    }
+    if (rejected.length) ctx.ui.notify(`Ignored invalid paths: ${rejected.slice(0, 3).join(", ")}${rejected.length > 3 ? "…" : ""}`, "warning");
+    const count = paths.length === 1 ? "1 ignored path" : `${paths.length} ignored paths`;
+    ctx.ui.notify(paths.length ? `Including ${count}; applies from the next request` : "No ignored paths included", "info");
   };
   const restore = (ctx: ExtensionContext): void => {
     settingsGeneration++;
@@ -507,6 +545,9 @@ export default function iterationDiff(pi: ExtensionAPI): void {
   let registeredCommands = false;
   pi.on("session_start", (_event, ctx) => {
     restore(ctx);
+    const loadedIncludes = loadIncludes();
+    includes = loadedIncludes.value;
+    if (loadedIncludes.status !== "ok") ctx.ui.notify(`${INCLUDE_FILE} is invalid or unreadable; no ignored paths included`, "warning");
     shortcuts?.dispose();
     const loaded = loadKeymap();
     keyOverrides = loaded.overrides;

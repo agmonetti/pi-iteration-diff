@@ -53,8 +53,10 @@ export class IterationCapture {
   private windows: CapturedWindow[] = [];
   private readonly capture: Capture;
 
-  constructor(limits: Partial<CaptureLimits> = {}, capture?: Capture) {
-    const backend = capture ?? ((root: string, signal: AbortSignal) => captureSnapshot(root, limits, signal));
+  /** `limits` may be resolved per root at each capture, e.g. for per-repository opt-in includes. */
+  constructor(limits: Partial<CaptureLimits> | ((root: string) => Partial<CaptureLimits>) = {}, capture?: Capture) {
+    const resolve = typeof limits === "function" ? limits : (): Partial<CaptureLimits> => limits;
+    const backend = capture ?? ((root: string, signal: AbortSignal) => captureSnapshot(root, resolve(root), signal));
     let pending = Promise.resolve();
     this.capture = (root, signal) => {
       const job = pending.then(() => { signal.throwIfAborted(); return backend(root, signal); });

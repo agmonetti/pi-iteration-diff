@@ -3,7 +3,7 @@ import { constants, type BigIntStats } from "node:fs";
 import { lstat, open, readdir, readlink, realpath } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, parse, relative, resolve, sep } from "node:path";
-import { gitTopLevel, runGit } from "./git-ops.js";
+import { gitTopLevel, pathspecChunks, runGit } from "./git-ops.js";
 import { detectBinaryFormat, type BinaryEntry, type Snapshot } from "./model.js";
 
 export interface CaptureLimits {
@@ -15,6 +15,11 @@ export interface CaptureLimits {
   maxMs: number;
   /** Literal relative path prefixes; no glob engine or filesystem discovery. */
   exclude: readonly string[];
+  /**
+   * Opt-in literal relative paths or directory prefixes to capture even when Git
+   * ignores them. Sensitive-path, content and size policies still apply.
+   */
+  includeIgnored: readonly string[];
 }
 
 export const defaultLimits: Readonly<CaptureLimits> = {
@@ -25,7 +30,10 @@ export const defaultLimits: Readonly<CaptureLimits> = {
   maxDepth: 64,
   maxMs: 10_000,
   exclude: [],
+  includeIgnored: [],
 };
+
+export const MAX_INCLUDED_IGNORED = 64;
 
 const BINARY_PROBE_BYTES = 8_192;
 const BINARY_STREAM_CHUNK = 65_536;
@@ -219,13 +227,16 @@ async function enumerateNonGitWorkspace(
 
 function validateLimits(limits: CaptureLimits): void {
   for (const [key, value] of Object.entries(limits)) {
-    if (key !== "exclude" && (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1)) {
+    if (key !== "exclude" && key !== "includeIgnored" && (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1)) {
       throw new Error("invalid-capture-limit");
     }
   }
   if (limits.exclude.length > limits.maxFiles || !limits.exclude.every(p => validPath(p)) ||
       limits.exclude.reduce((n, p) => n + Buffer.byteLength(p), 0) > limits.maxEnumerationBytes) {
     throw new Error("invalid-exclusion-prefix");
+  }
+  if (limits.includeIgnored.length > MAX_INCLUDED_IGNORED || !limits.includeIgnored.every(p => validPath(p))) {
+    throw new Error("invalid-included-path");
   }
 }
 
@@ -410,6 +421,7 @@ export async function captureSnapshot(root: string, options: Partial<CaptureLimi
   let symlinks = new Map<string, string>();
   let enumerationComplete = false;
   let bytes = 0;
+  let included: string[] | undefined;
   const check = (): void => { if (signal.aborted) throw new Error("capture-cancelled-or-timeout"); };
   try {
     check();
@@ -435,6 +447,19 @@ export async function captureSnapshot(root: string, options: Partial<CaptureLimi
       if (ignoredList.length + limits.exclude.length > limits.maxFiles) throw new Error("exclusion-count-limit");
       for (const path of ignoredList) { ignored.add(path); omitted.set(path, "policy"); }
       paths = [...new Set(new TextDecoder("utf-8", { fatal: true }).decode(listing).split("\0").filter(Boolean))];
+      if (limits.includeIgnored.length) {
+        const extra = new Set<string>();
+        for (const chunk of pathspecChunks(limits.includeIgnored)) {
+          const out = new TextDecoder("utf-8", { fatal: true }).decode(await runGit(
+            root, ["ls-files", "-z", "--cached", "--others", "--ignored", "--exclude-standard", "--", ...chunk],
+            signal, limits.maxEnumerationBytes,
+          ));
+          for (const path of out.split("\0")) if (path) extra.add(path);
+        }
+        for (const path of extra) { ignored.delete(path); omitted.delete(path); }
+        paths = [...new Set([...paths, ...extra])];
+        included = [...new Set(limits.includeIgnored)].sort();
+      }
       enumerationComplete = paths.length <= limits.maxFiles;
       if (!enumerationComplete) issues.add("file-count-limit");
     } else {
@@ -452,5 +477,6 @@ export async function captureSnapshot(root: string, options: Partial<CaptureLimi
     enumerationComplete = false;
     issues.add(error instanceof Error && !("code" in error) ? error.message : "capture-unavailable");
   }
-  return { root, startedAt, finishedAt: Date.now(), files, binaries, symlinks, omitted, enumerationComplete, issues: [...issues], bytes };
+  return { root, startedAt, finishedAt: Date.now(), files, binaries, symlinks, omitted,
+    ...(included ? { included } : {}), enumerationComplete, issues: [...issues], bytes };
 }

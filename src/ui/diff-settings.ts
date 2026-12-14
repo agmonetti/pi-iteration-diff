@@ -81,6 +81,12 @@ export const SETTING_ITEMS = [
   { id: "separateUntracked", label: "Separate untracked files" },
 ] as const;
 
+/** Opt-in per-repository Git-ignored paths; edited outside the menu in Pi's multi-line editor. */
+export interface IncludeSettings {
+  summary(): string;
+  edit(): void;
+}
+
 export class DiffSettingsComponent implements Component {
   private settings: DiffSettings;
   private selectedIndex = 0;
@@ -95,6 +101,7 @@ export class DiffSettingsComponent implements Component {
     private readonly onChange: (settings: DiffSettings) => void,
     private readonly onClose: () => void,
     private readonly keymaps?: KeymapSettings,
+    private readonly includes?: IncludeSettings,
   ) {
     this.settings = { ...initialSettings };
     this.dockWidthBeforeEdit = initialSettings.dockWidth;
@@ -102,7 +109,9 @@ export class DiffSettingsComponent implements Component {
 
   get capturesKey(): boolean { return this.keymapMenu?.capturesKey ?? false; }
   get isEditing(): boolean { return this.isEditingDockWidth; }
-  private get rowCount(): number { return SETTING_ITEMS.length + (this.keymaps ? 1 : 0); }
+  private get includesIndex(): number { return this.includes ? SETTING_ITEMS.length : -1; }
+  private get keymapIndex(): number { return this.keymaps ? SETTING_ITEMS.length + (this.includes ? 1 : 0) : -1; }
+  private get rowCount(): number { return SETTING_ITEMS.length + (this.includes ? 1 : 0) + (this.keymaps ? 1 : 0); }
   get currentSelectedIndex(): number { return this.selectedIndex; }
   get currentSettings(): DiffSettings { return { ...this.settings }; }
 
@@ -135,6 +144,14 @@ export class DiffSettingsComponent implements Component {
     for (let i = start; i < end; i++) {
       const item = SETTING_ITEMS[i];
       const isSelected = this.selectedIndex === i;
+      if (!item && i === this.includesIndex && this.includes) {
+        const prefix = isSelected ? this.theme.fg("accent", "→ ") : "  ";
+        const labelPadded = "Include ignored paths".padEnd(maxLabelWidth, " ");
+        const raw = `${this.includes.summary()}  ›`;
+        lines.push(truncateToWidth(`${prefix}${isSelected ? this.theme.fg("accent", labelPadded) : labelPadded}  ${
+          isSelected ? this.theme.fg("accent", raw) : this.theme.fg("muted", raw)}`, width));
+        continue;
+      }
       if (!item) {
         const label = isSelected ? this.theme.fg("accent", "→ Keybindings  ›") : "  Keybindings  ›";
         lines.push(truncateToWidth(label, width));
@@ -258,7 +275,11 @@ export class DiffSettingsComponent implements Component {
     }
 
     if (kb.matches(data, "tui.select.confirm") || matchesKey(data, "enter") || data === " ") {
-      if (this.keymaps && this.selectedIndex === SETTING_ITEMS.length) {
+      if (this.includes && this.selectedIndex === this.includesIndex) {
+        this.includes.edit();
+        return;
+      }
+      if (this.keymaps && this.selectedIndex === this.keymapIndex) {
         this.keymapMenu = new KeymapMenu(this.keymaps, () => { this.keymapMenu = undefined; }, this.theme);
         this.tui.requestRender();
         return;
@@ -432,13 +453,17 @@ export async function showDiffSettings(
   settings: DiffSettings,
   change: (settings: DiffSettings) => void,
   keymaps?: KeymapSettings,
-): Promise<void> {
+  includesSummary?: () => string,
+): Promise<"edit-includes" | undefined> {
   if (ctx.mode !== "tui") {
     ctx.ui.notify("Diff settings require Pi TUI", "warning");
-    return;
+    return undefined;
   }
+  let result: "edit-includes" | undefined;
   // Bottom-align across the viewport so transcript lines aren't cut around the menu.
   await ctx.ui.custom<void>((tui, theme, _keys, done) => {
-    return new DiffSettingsComponent(tui, theme, settings, change, () => done(), keymaps);
+    const includes = includesSummary ? { summary: includesSummary, edit: () => { result = "edit-includes"; done(); } } : undefined;
+    return new DiffSettingsComponent(tui, theme, settings, change, () => done(), keymaps, includes);
   }, { overlay: true, overlayOptions: { width: "100%", anchor: "bottom-center" } });
+  return result;
 }

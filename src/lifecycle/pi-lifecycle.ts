@@ -3,7 +3,10 @@ import { workspaceRoot, type CaptureLimits } from "../snapshots/capture.js";
 import { inputFingerprint, IterationCapture } from "./iteration-capture.js";
 
 /** Public Pi 1.4.0 events only; no editor, layout, session-log or Herdr writes. */
-export function registerCaptureLifecycle(pi: ExtensionAPI, limits: Partial<CaptureLimits> = {}): IterationCapture {
+export function registerCaptureLifecycle(
+  pi: ExtensionAPI,
+  limits: Partial<CaptureLimits> | ((root: string) => Partial<CaptureLimits>) = {},
+): IterationCapture {
   const controller = new IterationCapture(limits);
   let key: string | undefined;
   let generation = 0;

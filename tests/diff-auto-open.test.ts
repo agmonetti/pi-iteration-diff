@@ -302,7 +302,7 @@ test("grouping toggles on the same open Current view and restores on tree change
       panel.handleInput?.("s");
       await waitForPanel(panel, /Current \(HEAD\)/, 90);
       const before = panel.render(90);
-      const toggleGrouping = ["\x1b[A", "\x1b[A", "\r"];
+      const toggleGrouping = ["\x1b[A", "\x1b[A", "\x1b[A", "\r"];
       await f.settings(toggleGrouping);
       await waitForPanel(panel, /Current \(HEAD\)[\s\S]*Tracked \(1 file\)[\s\S]*Untracked \(1 file\)/, 90);
       assert.equal(f.tui.getFocusedComponent(), panel);
@@ -335,7 +335,7 @@ test("grouping toggles on the same open Current view and restores on tree change
 test("grouping is inert with a notice in non-Git workspaces", async () => {
   const f = await fixture(false, undefined, true);
   try {
-    await f.settings(["\x1b[A", "\x1b[A", "\r"]);
+    await f.settings(["\x1b[A", "\x1b[A", "\x1b[A", "\r"]);
     await f.begin(); await f.finish();
     await f.shortcuts.get("f6")!(f.ctx);
     const panel = f.tui.getFocusedComponent()!;

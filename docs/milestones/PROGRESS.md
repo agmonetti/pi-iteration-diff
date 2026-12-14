@@ -1,5 +1,23 @@
 # PROGRESS.md — Project Living Log
 
+### 2026-12-14 — Opt-in review of Git-ignored paths (FR-31)
+
+- User request: `RUNBOOK.md` and `RUNBOOK_HISTORY.md` in `abri-ecc` did not appear in `/diff`. Cause: both are listed in that repository's `.gitignore` (`!!`, not `??`), and capture excludes ignored files by design. The user chose an opt-in allowlist (option 2).
+- User-authorized `git push origin main` (`7ca87ce..0244978`) and installed-checkout fast-forward to `0244978`: **PASS**. SHA-256 verified the installed `package-lock.json`, `iteration-diff.json` and `iteration-diff-keys.json` unchanged.
+- Added `includeIgnored` capture limit (literal paths/prefixes via `git ls-files --cached --others --ignored -- :(literal)…`), `Snapshot.included` so absence under an ignored ancestor is known only for enumerated prefixes, a private per-repository store (`src/ui/include-store.ts`, `iteration-diff-includes.json`, 0600, atomic, refuses to overwrite invalid files), an `Include ignored paths` row in `/diff-settings` that opens Pi's editor, and an `Ignored` section in grouping. Two existing settings-navigation tests now press ↑ three times because the new row sits before Keybindings.
+- Tests: `tests/include-ignored.test.ts` (capture with included/excluded/sensitive files and an intact index; mid-request list change → partial, no false creation; invalid path rejection; grouping; store normalization/permissions; settings row). `npm run check` on Arch Linux, Node v26.15.0: **PASS** (249/249). Real capture of `abri-ecc` with both runbooks included: captured, no issues, ~270 ms. macOS/Windows CI and manual Herdr validation: **NOT RUN**.
+
+### 2026-12-14 — Fix "Separate untracked files" failing in large repositories
+
+- Symptom (manual, Pi inside Herdr, `abri-ecc` repo): the panel showed "Could not classify files; showing the combined list." Root cause: `classifyDiffPaths` ran repository-wide `git status --untracked-files=all --ignored=traditional`, which enumerated every ignored dependency file (21.4 MB) and exceeded the 16 MiB `runGit` cap (`enumeration-limit`).
+- Fix: `git status` and `git ls-files --ignored` now receive the diff paths as `:(literal)` pathspecs, chunked to ≤ 8,000 characters for native Windows command-line limits. Reproduction on the same repo: failure → `README.md => committed` in 27 ms.
+- Added test `classification scopes Git status to the requested literal paths` (glob characters, unrelated ignored files, multi-chunk). `npm run check` on Arch Linux, Node v26.15.0: **PASS** (244/244). macOS/Windows CI: **NOT RUN** for this change. Manual re-check in Herdr after `/reload`: pending.
+
+### 2026-12-09 — Roll out keybinding colors and verify native CI
+
+- User-authorized push and installed-checkout fast-forward from `b6704bb` to `7ca87ce`: **PASS**. SHA-256 verified the existing preferences and modified installed lockfile stayed unchanged.
+- GitHub Actions run `48389765711` on `7ca87ce`: **PASS** on `ubuntu-latest`, `macos-latest`, and native `windows-latest`, including the clean-checkout step. Manual Herdr color validation is pending after `/reload`.
+
 ### 2026-12-09 — Fix native Windows test assumptions
 
 - GitHub Actions run `48387810758` on `b6704bb`: Ubuntu and macOS **PASS**, native Windows **FAIL**. The non-Git fixture expected POSIX spelling for a native `readlink` target, and two Current diff tests asserted after a fixed 250 ms although Git runs asynchronously.

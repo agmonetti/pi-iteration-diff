@@ -174,7 +174,7 @@ async function readGitStatuses(
 }
 
 /** Literal pathspecs split to stay under native Windows command-line limits. */
-function pathspecChunks(paths: readonly string[], maxChars = 8_000): string[][] {
+export function pathspecChunks(paths: readonly string[], maxChars = 8_000): string[][] {
   const chunks: string[][] = [];
   let chunk: string[] = [];
   let size = 0;

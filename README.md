@@ -66,10 +66,13 @@ Run `/diff-settings` to configure preferences. Per-user preferences persist in `
 | Collapse hunks by default | Off | On / Off |
 | Fallback to Current (Git) | Off | On / Off |
 | Separate untracked files | Off | On / Off |
+| Include ignored paths | None | Per-repository path list |
 | Dock width | 45% | 30–60% |
 | Remember dock width | On | On / Off |
 
 **Separate untracked files** groups `Last iteration`, `Current (HEAD)`, and `History` into tracked changes first, then untracked changes. Classification uses Git status when the view opens, the source changes, or the setting is turned on. A new file that's already staged belongs in Tracked; an edited pre-existing untracked file belongs in Untracked. The setting does not add files to the review, and has no effect outside Git. The sections share all diff limits. `C` copies the sections in panel order; `c` copies just the selection as before.
+
+**Include ignored paths** lets `/diff` review specific Git-ignored files, such as private runbooks kept out of commits. Enter opens Pi's editor with one path per line, relative to the repository root; a directory includes everything below it. The list is stored per repository in `iteration-diff-includes.json` in the Pi agent directory, never in the repository. It applies from the next request to `Last iteration` and `History`; `Current (HEAD)` still shows only what Git reports. Other ignored files stay excluded, and secret-looking files (`.env`, keys, credentials) are never captured. With **Separate untracked files** on, included files appear in an `Ignored` section.
 
 ### Keybindings
 
